@@ -419,6 +419,7 @@ function vTrades() {
   const rows = l.map(e => { const x = new Date(e.t).toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long" }), h = x !== d ? `<p class="day">${x[0].toUpperCase() + x.slice(1)}</p>` : ""; d = x; return h + tradeRow(e) }).join("");
   return `<h1>${n ? `${n} ${n > 1 ? "nouveaux trades" : "nouveau trade"} en 24 h` : load ? "Nouveaux trades" : "Aucun nouveau trade en 24 h"}</h1>
   <p class="mut">Positions ouvertes ou retournées à 1 M$ et plus chez les traders suivis. Les réductions et les clôtures ne sont pas listées.</p>
+  ${pushBox()}
   ${load ? `<p class="mut">Lecture des ordres : ${fillsReady} comptes sur ${total}</p>` : ""}
   ${rows || (load ? "" : `<p class="empty">Rien pour l'instant. Les nouveaux trades s'ajoutent ici au fil des jours.</p>`)}
   ${partial.size ? `<p class="mut">Un trader passe trop d'ordres pour être lu en entier : ses trades peuvent être incomplets.</p>` : ""}`;
@@ -547,6 +548,7 @@ $("view").addEventListener("click", e => {
     selectCoin(c).then(() => { const m = market(c); if (m && p.lev) { ticket.lev = String(Math.min(p.lev, m.max)); if (route() === "ordre") render(true) } });
     return go("ordre");
   }
+  if (b.id === "pushbtn") return pushToggle();
   if (b.id === "pick") return go("choix");
   if (b.id === "review") return review();
   if (b.id === "delkey") { key = keyAddr = ""; store.del("key"); me.agents = null; return render(true) }
@@ -588,6 +590,35 @@ $("view").addEventListener("submit", e => {
   Promise.allSettled([loadPos(a, "", true), loadPos(a, "xyz", true), loadFills(a, true)]).then(() => { mergeFeed(); render() });
 });
 
+// ---------- notifications de l'app (Web Push) ----------
+// L'app s'abonne et dépose son abonnement dans une boîte ; la tâche GitHub « Alertes traders » la lit et envoie les notifications.
+let push = { can: "serviceWorker" in navigator && "PushManager" in window && "Notification" in window, on: false, busy: false, err: "" }, pushCfg = null;
+const b64u = s => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
+const pushCfgLoad = async () => pushCfg ||= await (await fetch("push.json", { cache: "no-store" })).json();
+async function pushSend(sub) { await fetch("https://ntfy.sh/" + (await pushCfgLoad()).mailbox, { method: "POST", body: JSON.stringify(sub) }); store.set("pushT", Date.now()) }
+async function pushInit() {
+  if (!push.can) return;
+  try {
+    const reg = await navigator.serviceWorker.register("sw.js"), sub = await reg.pushManager.getSubscription(); push.on = !!sub;
+    if (sub && Date.now() - store.get("pushT", 0) > 6 * 36e5) pushSend(sub).catch(() => {});   // rappel régulier, au cas où la tâche GitHub aurait perdu l'abonnement
+  } catch {}
+  if (route() === "trades") render();
+}
+async function pushToggle() {
+  if (push.busy) return; push.busy = true; push.err = "";
+  try {
+    if (push.on) { const reg = await navigator.serviceWorker.ready, cur = await reg.pushManager.getSubscription(); if (cur) await cur.unsubscribe(); push.on = false }
+    else {
+      if (await Notification.requestPermission() !== "granted") throw stop("Les notifications sont refusées pour cette app. Autorise-les dans les réglages du téléphone, puis réessaie.");
+      const reg = await navigator.serviceWorker.ready, cfg = await pushCfgLoad();
+      await pushSend(await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64u(cfg.vapid) })); push.on = true;
+    }
+  } catch (e) { push.err = e.sent === false ? e.message : "Activation impossible pour le moment. Réessaie dans un instant." }
+  push.busy = false; render(true);
+}
+const pushBox = () => !push.can ? `<p class="note">Pour recevoir les alertes en notification, installe l'app sur l'écran d'accueil (Partager, puis « Sur l'écran d'accueil ») et ouvre-la depuis son icône.</p>`
+  : `<p class="note">${push.on ? "Notifications activées sur cet appareil, aux mêmes seuils que ntfy." : "Reçois une notification à chaque nouveau trade, aux mêmes seuils que ntfy."} <button class="txt" id="pushbtn">${push.on ? "Désactiver" : "Activer les notifications"}</button>${push.err ? `<br><span class="short">${esc(push.err)}</span>` : ""}</p>`;
+
 // ---------- rythme : seulement quand l'app est à l'écran ----------
 const onTraders = () => !["compte", "ordre", "choix"].includes(route());
 setInterval(() => {   // suivi : positions toutes les minutes, ordres toutes les 2 minutes
@@ -603,6 +634,6 @@ let n10 = 0;
 setInterval(() => { if (!document.hidden && route() === "compte" && cfg.addr) loadMe(++n10 % 6 === 0) }, 1e4);   // compte toutes les 10 secondes
 document.addEventListener("visibilitychange", () => { if (document.hidden) return; enter(); if (onTraders() && Date.now() - posT > 15e3) { refreshPos(); if (fillsT) refreshFills() } });
 
-render(true); enter();
+render(true); enter(); pushInit();
 fetch(LINKS).then(r => r.json()).then(j => { store.set("links", j.liens || []); buildTraders(j.liens || []) }).catch(() => {})
   .finally(async () => { await refreshPos(); await refreshFills(); scanDexs().catch(() => {}) });

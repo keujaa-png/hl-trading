@@ -20,6 +20,10 @@ Ouvre l'adresse dans Safari, touche Partager, puis « Sur l'écran d'accueil ».
 - Ne colle jamais la clé de ton wallet principal.
 - Le réglage « Testnet » permet d'essayer avec de l'argent fictif.
 
+## Notifications
+
+Dans l'onglet Trades, « Activer les notifications » abonne l'appareil (sur iPhone, l'app doit être installée sur l'écran d'accueil). La tâche GitHub Actions « Alertes traders » tourne toutes les 5 minutes environ, applique les règles de `tools/watch10.py` (les mêmes que pour ntfy) et envoie les notifications avec la clé du secret `VAPID_PRIVATE_KEY`. La clé publique et le nom de la boîte des abonnements sont dans `push.json`.
+
 ## Fichiers
 
 - `app.js` : écrans et logique. La liste des traders suivis est en haut du fichier.
@@ -29,4 +33,4 @@ Ouvre l'adresse dans Safari, touche Partager, puis « Sur l'écran d'accueil ».
 
 Les deux bibliothèques sont incluses dans le dépôt pour ne dépendre d'aucun serveur tiers.
 
-La page n'autorise de connexions que vers api.hyperliquid.xyz, api.hyperliquid-testnet.xyz et raw.githubusercontent.com.
+La page n'autorise de connexions que vers api.hyperliquid.xyz, api.hyperliquid-testnet.xyz, raw.githubusercontent.com et ntfy.sh (dépôt de l'abonnement aux notifications).
