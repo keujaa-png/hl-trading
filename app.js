@@ -938,7 +938,10 @@ async function pushSend(sub) { await fetch("https://ntfy.sh/" + (await pushCfgLo
 async function pushInit() {
   if (!push.can) return;
   try {
-    const reg = await navigator.serviceWorker.register("sw.js"), sub = await reg.pushManager.getSubscription(); push.on = !!sub;
+    const reg = await navigator.serviceWorker.register("sw.js"); let sub = await reg.pushManager.getSubscription();
+    const k = sub?.options?.applicationServerKey, want = sub && b64u((await pushCfgLoad()).vapid);
+    if (k && String(new Uint8Array(k)) !== String(want)) { await sub.unsubscribe(); sub = null }   // clé d'envoi remplacée : l'ancien abonnement ne recevrait plus rien
+    push.on = !!sub;
     if (sub && Date.now() - store.get("pushT", 0) > 6 * 36e5) pushSend(sub).catch(() => {});   // rappel régulier, au cas où la tâche GitHub aurait perdu l'abonnement
   } catch {}
   if (route() === "trades") render();
