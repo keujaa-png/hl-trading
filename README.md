@@ -29,8 +29,9 @@ Ouvre l'adresse dans Safari, touche Partager, puis « Sur l'écran d'accueil ».
 Dans Compte, icône des réglages :
 
 - Connexion rapide : « Scanner le QR code » lit le QR affiché par app.hyperliquid.xyz sur ordinateur (icône ordinateur et téléphone). Il contient l'adresse du compte et une clé API nommée « Mobile QR ». La clé n'est enregistrée que si Hyperliquid confirme qu'elle est active sur ce compte.
+- Verrou Face ID : une passkey de l'iPhone garde l'app à chaque ouverture et après 2 minutes en arrière-plan. Sur iOS 18 et suivants, la passkey fournit un secret (extension PRF de WebAuthn) qui chiffre la clé API en AES-GCM : la clé enregistrée est illisible sans Face ID. « Face ID ne marche plus ? » retire le verrou et efface la clé.
 - Compte : colle l'adresse publique de ton compte Hyperliquid.
-- Ordres : crée une clé sur app.hyperliquid.xyz/API et colle sa clé privée dans les réglages. Elle peut passer des ordres, pas retirer des fonds. Elle reste dans le stockage de l'app sur le téléphone et n'est envoyée qu'à Hyperliquid, sous forme de signature.
+- Ordres : crée une clé sur app.hyperliquid.xyz/API et colle sa clé privée dans les réglages. Elle peut passer des ordres, pas retirer des fonds ; volée, elle permet quand même de faire perdre de l'argent au compte par des ordres. Elle reste dans le stockage de l'app sur le téléphone et n'est envoyée qu'à Hyperliquid, sous forme de signature.
 - Ne colle jamais la clé de ton wallet principal.
 - Le réglage « Testnet » permet d'essayer avec de l'argent fictif.
 

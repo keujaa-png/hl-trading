@@ -410,7 +410,8 @@ function buildOrder() {
   return { m, buy, type: t.type, sz, ref, px: px_, trig, orders, min, gap, act, rnd: t.rnd, tif: t.tif, lev, cross: m.iso ? false : t.cross, ro, tp, sl };
 }
 const stop = m => Object.assign(new Error(m), { sent: false });   // erreur avant l'envoi : rien n'est parti
-async function freshMid(m) { try { await refreshMids(dexOf(m.name), "now") } catch { throw stop("Hyperliquid ne répond pas : rien n'a été envoyé.") } if (!(m.mid > 0)) throw stop("Prix du marché indisponible : rien n'a été envoyé.") }
+async function freshMid(m) { if (m.name === ticket.coin && Date.now() - bboT < 2e3 && m.mid > 0) return;   // prix en direct tout frais : pas d'aller-retour de plus
+  try { await refreshMids(dexOf(m.name), "now") } catch { throw stop("Hyperliquid ne répond pas : rien n'a été envoyé.") } if (!(m.mid > 0)) throw stop("Prix du marché indisponible : rien n'a été envoyé.") }
 const send = action => exchange(net(), key, action, cfg.testnet), slipPx = (m, buy) => rp(m.mid * (buy ? 1 + cfg.slip / 100 : 1 - cfg.slip / 100), m);
 const mk1 = (m, buy, p, s, ro, t) => ({ a: m.id, b: buy, p: wire(rp(p, m)), s: wire(s), r: ro, t });
 const lim1 = tif => ({ limit: { tif } }), trg1 = (m, tpx, tpsl, isMarket = true) => ({ trigger: { isMarket, triggerPx: wire(rp(tpx, m)), tpsl } });
@@ -610,7 +611,7 @@ function vAccount() {
   return `<div class="ah"><div><span class="mut">Valeur totale</span><h1 class="big">${me.t ? money(T) : "…"}</h1><span class="mut">${short(cfg.addr)}</span></div><a class="ib" href="#reglages" aria-label="Réglages">${ICO.gear}</a></div>
   <div class="card"><div class="l1"><span class="mut">PnL</span><b class="${cls(c.at(-1) || 0)}">${c.length ? sgm(c.at(-1)) : "–"}</b></div>${c.length > 1 ? spark(c, "Évolution du PnL de ton compte") : ""}${seg("period", period, [["day", "24 h"], ["week", "7 j"], ["month", "30 j"], ["allTime", "Total"]])}</div>
   <div class="card">${kv([["PnL latent", sgm(U), cls(U)], ["Marge utilisée", money(M)], ["Exposition", money(n)], ["Levier du compte", T > 0 ? nf(n / T, 2) + "x" : "–"], ["Marge de maintenance", money(sum("mm"))], ["Volume sur la période", P ? money(+P.vlm) : "–"], me.fees ? ["Frais taker / maker", nf(me.fees.t * 100, 4) + " / " + nf(me.fees.m * 100, 4) + " %"] : null])}</div>
-  <a class="ghost" href="https://app.hyperliquid.xyz/portfolio" target="_blank" rel="noopener">Déposer ou retirer sur le site Hyperliquid</a><p class="mut">Ta clé API ne peut pas déplacer de fonds, c'est voulu.</p>
+  <a class="ghost" href="https://app.hyperliquid.xyz/portfolio" target="_blank" rel="noopener">Déposer ou retirer sur le site Hyperliquid</a><p class="mut">Ta clé API ne peut ni déposer ni retirer.</p>
   <div id="acct"></div>`;
 }
 function vSettings() {
@@ -620,8 +621,10 @@ function vSettings() {
   <h2>Compte</h2><p class="mut">Adresse publique de ton compte Hyperliquid. Elle ne donne aucun accès à tes fonds.</p><form id="setaddr"><input id="myaddr" value="${esc(cfg.addr)}" placeholder="Adresse 0x…" aria-label="Adresse de ton compte Hyperliquid" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off"><p class="short" id="addrerr" role="alert" hidden></p><button class="${cfg.addr ? "ghost" : "act"}">${cfg.addr ? "Changer d'adresse" : "Afficher mon compte"}</button></form>
   <h2>Clé API pour passer des ordres</h2>${key ? `<p>Clé active : ${short(keyAddr)}${ag ? ` (${esc(ag.name || "sans nom")}), valable jusqu'au ${new Date(ag.validUntil).toLocaleDateString("fr-FR")}` : ""}. Elle est enregistrée sur ce téléphone uniquement.</p>
   ${me.agents && !ag ? `<p class="short">Cette clé n'apparaît pas parmi les clés API de ce compte : vérifie que tu as collé la bonne.</p>` : ""}<button class="txt short" id="delkey">Supprimer la clé de ce téléphone</button>`
-  : `<p class="mut">Crée une clé sur app.hyperliquid.xyz/API, puis colle ici sa clé privée. Elle permet de passer des ordres mais pas de retirer des fonds. Elle reste sur ce téléphone et n'est envoyée nulle part. Ne colle jamais la clé de ton wallet principal.</p>
+  : `<p class="mut">Crée une clé sur app.hyperliquid.xyz/API, puis colle ici sa clé privée. Elle ne peut pas retirer de fonds, mais quelqu'un qui la vole peut te faire perdre de l'argent avec des ordres : active le verrou Face ID. Elle reste sur ce téléphone et n'est envoyée nulle part. Ne colle jamais la clé de ton wallet principal.</p>
   <form id="setkey"><input id="apikey" type="password" placeholder="Clé privée de la clé API" aria-label="Clé privée de la clé API" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off"><p class="short" id="keyerr" role="alert" hidden></p><button class="act">Enregistrer la clé</button></form>`}
+  <h2>Verrou Face ID</h2>${lock ? `<p>Verrou actif. ${lock.enc ? "Ta clé API est chiffrée : elle ne se lit qu'après Face ID." : "Cet iPhone ne permet pas de chiffrer la clé : le verrou bloque l'écran, la clé reste enregistrée telle quelle."} L'app se verrouille à chaque ouverture et après 2 minutes en arrière-plan.</p><button class="txt short" id="lockb">Retirer le verrou</button>`
+  : `<p class="mut">Face ID à chaque ouverture, et clé API chiffrée sur ce téléphone quand l'iPhone le permet. L'iPhone te proposera d'enregistrer une clé d'accès (passkey) : accepte.</p><button class="act" id="lockb">Activer le verrou Face ID</button>`}${lockErr ? `<p class="short">${esc(lockErr)}</p>` : ""}
   <h2>Glissement maximal des ordres au marché</h2>${seg("slip", String(cfg.slip), [["0.5", "0,5 %"], ["1", "1 %"], ["2", "2 %"], ["5", "5 %"]])}
   <h2>Réseau</h2><p class="mut">Le testnet utilise de l'argent fictif.</p>${seg("net", cfg.testnet ? "test" : "main", [["main", "Mainnet"], ["test", "Testnet"]])}
   <p class="mut" style="margin-top:28px">App personnelle non officielle, sans lien avec Hyperliquid. Graphiques : TradingView Lightweight Charts.</p>`;
@@ -889,8 +892,8 @@ async function linkAccount(d) {
   for (let i = 0; i < 3 && !ag; i++) { if (i) await new Promise(r => setTimeout(r, 1500)); try { ag = (await post({ type: "extraAgents", user: d.addr }, 20, true, base)).find(x => String(x.address).toLowerCase() === a && x.validUntil > Date.now()); up = true } catch {} }
   if (sh !== mine) return;   // panneau fermé entre-temps
   if (!ag) return warn(up ? "Cette clé n'est pas ou plus active sur ce compte. Affiche un nouveau QR code sur le site et recommence." : "Hyperliquid ne répond pas : rien n'a été enregistré.");
-  sheet({ title: "Connecter ce compte ?", local: true, label: "Connecter", html: kv([["Compte", short(d.addr)], ["Clé", esc(ag.name || "sans nom")], ["Valable jusqu'au", new Date(ag.validUntil).toLocaleDateString("fr-FR")], ["Réseau", d.testnet ? "Testnet, argent fictif" : "Mainnet, argent réel"], cfg.addr && cfg.addr !== d.addr ? ["Remplace", short(cfg.addr), "warn"] : null]) + `<p class="mut">Cette clé peut passer des ordres, pas retirer des fonds. Elle reste sur ce téléphone.</p>`,
-    go() { cfg.addr = d.addr; cfg.testnet = d.testnet; store.set("cfg", cfg); key = d.key; keyAddr = a; store.set("key", key); resetMe(); toast("Compte connecté"); go("ordre"); feeds(); loadMe(true); selectCoin(ticket.coin) } });
+  sheet({ title: "Connecter ce compte ?", local: true, label: "Connecter", html: kv([["Compte", short(d.addr)], ["Clé", esc(ag.name || "sans nom")], ["Valable jusqu'au", new Date(ag.validUntil).toLocaleDateString("fr-FR")], ["Réseau", d.testnet ? "Testnet, argent fictif" : "Mainnet, argent réel"], cfg.addr && cfg.addr !== d.addr ? ["Remplace", short(cfg.addr), "warn"] : null]) + `<p class="mut">Cette clé ne peut pas retirer de fonds, mais elle peut passer des ordres : protège-la avec le verrou Face ID. Elle reste sur ce téléphone.</p>`,
+    go() { cfg.addr = d.addr; cfg.testnet = d.testnet; store.set("cfg", cfg); saveKey(d.key); resetMe(); toast("Compte connecté"); go("ordre"); feeds(); loadMe(true); selectCoin(ticket.coin) } });
 }
 
 // ---------- gestes ----------
@@ -916,8 +919,8 @@ $("view").addEventListener("click", e => {
   if (b.classList.contains("grpb")) return pickGroup();
   if (b.id === "unit" || b.classList.contains("unitb")) { const m = market(ticket.coin), ref = refPx(m), x = num(ticket.size); ticket.unit = ticket.unit === "coin" ? "usd" : "coin"; store.set("unit", ticket.unit); if (x > 0) ticket.size = raw(ticket.unit === "coin" ? roundSz(x / ref, m.d) : +(x * ref).toFixed(2)); $("tform").innerHTML = vForm(); calc(); return paintBook() }
   if (d.fill === "mid") { const m = market(ticket.coin); ticket.px = raw(rp(m.mid, m)); $("lpx").value = ticket.px; return calc() }
-  const act = { pushbtn: pushToggle, qrb: askQr, pick: () => go("choix"), review, levb: askLever, levb2: askLever, pro: pickPro, closeall: askCloseAll, cancelall: askCancelAll, fav: () => { setFav(ticket.coin); paintHeadBox() }, emab: () => { store.set("ema", ema = !ema); paintPanel() }, tallb: () => { tall = !tall; paintPanel() },
-    delkey: () => { key = keyAddr = ""; store.del("key"); me.agents = null; render(true) }, del: () => { const t = curTrader(); extra = extra.filter(x => x.id !== t.id); store.set("extra", extra); buildTraders(store.get("links", [])); go("traders") } }[b.id];
+  const act = { pushbtn: pushToggle, qrb: askQr, lockb: lockToggle, pick: () => go("choix"), review, levb: askLever, levb2: askLever, pro: pickPro, closeall: askCloseAll, cancelall: askCancelAll, fav: () => { setFav(ticket.coin); paintHeadBox() }, emab: () => { store.set("ema", ema = !ema); paintPanel() }, tallb: () => { tall = !tall; paintPanel() },
+    delkey: () => { saveKey(""); me.agents = null; render(true) }, del: () => { const t = curTrader(); extra = extra.filter(x => x.id !== t.id); store.set("extra", extra); buildTraders(store.get("links", [])); go("traders") } }[b.id];
   if (act) return act();
   if (g === "ptab") { ptab = v; return paintPanel() } if (g === "iv") { store.set("iv", iv = v); paintPanel(); feeds(); return loadCandles() }
   if (g === "atab") { atab = v; paintAcct(); if (v === "funding" || v === "hist") loadExtra(v); return }
@@ -955,7 +958,7 @@ $("view").addEventListener("submit", e => {
     if (/^(0x)?[0-9a-fA-F]{40}$/.test(k)) return say("keyerr", "C'est l'adresse de la clé API (40 caractères), pas sa clé privée. La clé privée fait 64 caractères : Hyperliquid l'affiche une seule fois, au moment où tu crées la clé. Si tu ne l'as plus, crée une nouvelle clé.");
     if (!validKey(k)) return say("keyerr", `Cette clé n'est pas valide : il faut 64 caractères hexadécimaux (0 à 9, a à f), avec ou sans 0x. Reçu : ${k.replace(/^0x/, "").length} caractères.`);
     const a = addressOf(k); if (a === cfg.addr) return say("keyerr", "C'est la clé de ton wallet principal. Ne l'enregistre pas ici : crée une clé API sur app.hyperliquid.xyz/API.");
-    key = k.startsWith("0x") ? k : "0x" + k; keyAddr = a; store.set("key", key); softT = 0; $("apikey").value = ""; document.activeElement.blur(); render(true); return loadMe(true);
+    saveKey(k.startsWith("0x") ? k : "0x" + k); softT = 0; $("apikey").value = ""; document.activeElement.blur(); render(true); return loadMe(true);
   }
   if (f !== "add") return;
   const a = $("addr").value.trim().toLowerCase(), bad = !/^0x[0-9a-f]{40}$/.test(a) ? "Cette adresse n'est pas valide : 0x suivi de 40 caractères." : traders.some(t => t.accts.includes(a)) ? "Ce compte est déjà suivi." : "";
@@ -1000,6 +1003,56 @@ async function pushToggle() {
 const pushBox = () => !push.can ? `<p class="note">Pour recevoir les alertes en notification, installe l'app sur l'écran d'accueil (Partager, puis « Sur l'écran d'accueil ») et ouvre-la depuis son icône.</p>`
   : `<p class="note">${push.on ? "Notifications activées sur cet appareil, aux mêmes seuils que ntfy." : "Reçois une notification à chaque nouveau trade, aux mêmes seuils que ntfy."} <button class="txt" id="pushbtn">${push.on ? "Désactiver" : "Activer les notifications"}</button>${push.err ? `<br><span class="short">${esc(push.err)}</span>` : ""}</p>`;
 
+// ---------- verrou Face ID ----------
+// Une passkey de l'iPhone (Face ID, ou le code de l'iPhone en secours) garde l'app. Quand l'iPhone le permet (extension PRF, iOS 18 et suivants),
+// la passkey fournit un secret qui chiffre la clé API : sans Face ID, la clé enregistrée est illisible, même pour une autre page ou un autre code.
+let lock = store.get("lock", null), aes = null, locked = false, lockBusy = false, lockErr = "", hiddenAt = 0, resetArm = 0, faceCtl = null;
+const LOCK_AFTER = 12e4, rnd = n => crypto.getRandomValues(new Uint8Array(n)), b64 = b => btoa(String.fromCharCode(...new Uint8Array(b))), unb64 = t => Uint8Array.from(atob(t), c => c.charCodeAt(0));
+const aesFrom = async secret => crypto.subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: new TextEncoder().encode("hl-trading cle api v1") }, await crypto.subtle.importKey("raw", secret, "HKDF", false, ["deriveKey"]), { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+async function faceGet(l, signal) {   // demande Face ID ; renvoie le secret de la passkey s'il existe
+  const c = await navigator.credentials.get({ signal, publicKey: { challenge: rnd(32), rpId: location.hostname, allowCredentials: [{ type: "public-key", id: unb64(l.id) }], userVerification: "required", timeout: 6e4, extensions: l.enc ? { prf: { eval: { first: unb64(l.salt) } } } : {} } });
+  if (!(new Uint8Array(c.response.authenticatorData)[32] & 4)) throw stop("L'iPhone n'a pas vérifié ton identité.");
+  const x = c.getClientExtensionResults().prf?.results?.first; return x ? new Uint8Array(x) : null;
+}
+function saveKey(k) {   // seul endroit où la clé API est enregistrée ; k vide = suppression
+  key = k; keyAddr = k ? addressOf(k) : "";
+  if (!lock?.enc) return k ? store.set("key", k) : store.del("key");
+  store.del("key"); delete lock.iv; delete lock.ct; if (!k) return store.set("lock", lock);
+  const iv = rnd(12); return crypto.subtle.encrypt({ name: "AES-GCM", iv }, aes, new TextEncoder().encode(k)).then(ct => { if (key !== k) return; lock.iv = b64(iv); lock.ct = b64(ct); store.set("lock", lock) });
+}
+async function lockOn() {
+  if (!window.PublicKeyCredential || !navigator.credentials) throw stop("Cet appareil ne propose pas Face ID aux apps web.");
+  const salt = rnd(32), c = await navigator.credentials.create({ publicKey: { challenge: rnd(32), rp: { name: "HL Trading", id: location.hostname }, user: { id: rnd(16), name: "HL Trading", displayName: "HL Trading" },
+    pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }], authenticatorSelection: { authenticatorAttachment: "platform", residentKey: "preferred", userVerification: "required" }, timeout: 6e4, attestation: "none", extensions: { prf: { eval: { first: salt } } } } });
+  const x = c.getClientExtensionResults().prf, l = { id: b64(c.rawId), salt: b64(salt), enc: !!(x?.enabled || x?.results?.first) };
+  let secret = x?.results?.first ? new Uint8Array(x.results.first) : null;
+  if (l.enc && !secret) secret = await faceGet(l).catch(() => null);   // certains iPhone ne donnent le secret qu'à la seconde demande
+  if (!secret) l.enc = false;
+  const k = key; if (l.enc) aes = await aesFrom(secret); lock = l; store.set("lock", lock); await saveKey(k);
+}
+async function lockOff() { await faceGet({ ...lock, enc: false }); const k = key; lock = null; aes = null; store.del("lock"); saveKey(k) }
+async function lockToggle() {
+  if (lockBusy) return; lockBusy = true; lockErr = "";
+  try { lock ? await lockOff() : await lockOn() } catch (e) { lockErr = e.sent === false ? e.message : e.name === "NotAllowedError" ? "Face ID annulé ou refusé. Rien n'a changé." : `Impossible : ${e.name}, ${e.message}` }
+  lockBusy = false; if (route() === "reglages") render(true);
+}
+function lockNow() { if (!lock || locked) return; locked = true; key = ""; aes = null; if (!busy) closeSheet(); $("lockm").textContent = ""; $("lockscr").hidden = false }
+async function unlock(quiet) {   // un appui sur le bouton remplace une demande restée sans réponse
+  if (!locked) return; faceCtl?.abort(); const ctl = faceCtl = new AbortController(), say = t => $("lockm").textContent = t; say("");
+  try {
+    const secret = await faceGet(lock, ctl.signal); let k = store.get("key", "");
+    if (lock.enc) { if (!secret) throw stop("Cet iPhone n'a pas rendu le secret de la passkey. Réessaie."); aes = await aesFrom(secret); k = lock.ct ? new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(lock.iv) }, aes, unb64(lock.ct))) : "" }
+    if (ctl !== faceCtl || !locked) return;
+    key = k; keyAddr = k ? addressOf(k) : ""; locked = false; $("lockscr").hidden = true; softT = 0; render(true); loadMe(true);
+  } catch (e) { if (ctl === faceCtl && quiet !== true) say(e.sent === false ? e.message : e.name === "NotAllowedError" ? "Face ID annulé. Touche le bouton pour réessayer." : `Déverrouillage impossible : ${e.name}`) }
+}
+function lockReset() {   // passkey perdue : on retire le verrou, et la clé API avec
+  const b = $("lockreset"); if (Date.now() - resetArm > 8e3) { resetArm = Date.now(); b.textContent = "Confirmer : retirer le verrou et effacer la clé API de ce téléphone"; return }
+  lock = null; aes = null; locked = false; key = keyAddr = ""; store.del("lock"); store.del("key"); resetArm = 0; b.textContent = "Face ID ne marche plus ?"; $("lockscr").hidden = true; render(true);
+}
+function lockInit() { $("unlockb").onclick = () => unlock(); $("lockreset").onclick = lockReset; if (!lock) return; locked = true; key = ""; $("lockscr").hidden = false; unlock(true) }
+document.addEventListener("visibilitychange", () => { if (document.hidden) hiddenAt = Date.now(); else if (lock && !locked && hiddenAt && Date.now() - hiddenAt > LOCK_AFTER) { lockNow(); unlock(true) } });
+
 // ---------- rythme : seulement quand l'app est à l'écran ----------
 setInterval(() => {   // suivi : positions toutes les minutes, ordres toutes les 2 minutes
   if (document.hidden || ownRoutes.includes(route())) return;
@@ -1016,7 +1069,7 @@ let n10 = 0;
 setInterval(() => { if (!document.hidden && cfg.addr && ["compte", "ordre"].includes(route())) loadMe(++n10 % 6 === 0) }, 1e4);   // compte toutes les 10 secondes
 document.addEventListener("visibilitychange", () => { if (document.hidden) return; enter(); if (!ownRoutes.includes(route()) && Date.now() - posT > 15e3) { refreshPos(); if (fillsT) refreshFills() } });
 
-render(true); enter(); pushInit();
+lockInit(); render(true); enter(); pushInit();
 fetch(LINKS).then(r => r.json()).then(j => { store.set("links", j.liens || []); buildTraders(j.liens || []) }).catch(() => {})
   .finally(async () => { if (ownRoutes.includes(route())) await new Promise(r => setTimeout(r, 4e3));   // ton compte d'abord, le suivi des traders ensuite
     await refreshPos(); await refreshFills(); scanDexs().catch(() => {}) });
