@@ -28,6 +28,7 @@ Ouvre l'adresse dans Safari, touche Partager, puis « Sur l'écran d'accueil ».
 
 Dans Compte, icône des réglages :
 
+- Connexion rapide : « Scanner le QR code » lit le QR affiché par app.hyperliquid.xyz sur ordinateur (icône ordinateur et téléphone). Il contient l'adresse du compte et une clé API nommée « Mobile QR ». La clé n'est enregistrée que si Hyperliquid confirme qu'elle est active sur ce compte.
 - Compte : colle l'adresse publique de ton compte Hyperliquid.
 - Ordres : crée une clé sur app.hyperliquid.xyz/API et colle sa clé privée dans les réglages. Elle peut passer des ordres, pas retirer des fonds. Elle reste dans le stockage de l'app sur le téléphone et n'est envoyée qu'à Hyperliquid, sous forme de signature.
 - Ne colle jamais la clé de ton wallet principal.
@@ -43,6 +44,7 @@ Dans l'onglet Alertes, « Activer les notifications » abonne l'appareil (sur iP
 - `hl.js` : signature et envoi des ordres. Signatures vérifiées identiques au SDK Python officiel, pour chaque type d'action.
 - `live.js` : flux en direct (WebSocket public de Hyperliquid).
 - `lightweight-charts.js` : TradingView Lightweight Charts 5.4.0 (copie exacte du paquet npm `lightweight-charts`, fichier dist/lightweight-charts.standalone.production.mjs, licence Apache 2.0).
+- `jsqr.js` : jsQR 1.4.0 (copie exacte du paquet npm `jsqr`, fichier dist/jsQR.js, licence Apache 2.0), chargé seulement au moment du scan.
 - `secp256k1.js` : noble-secp256k1 2.3.0 (copie exacte de github.com/paulmillr/noble-secp256k1, fichier index.js).
 - `sha3.js` : js-sha3 0.9.3 (copie exacte de github.com/emn178/js-sha3, fichier src/sha3.js).
 

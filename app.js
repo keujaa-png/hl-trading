@@ -616,7 +616,8 @@ function vAccount() {
 function vSettings() {
   const ag = me.agents?.find(a => String(a.address).toLowerCase() === keyAddr);
   return `<a class="txt" href="#compte">Retour au compte</a><h1>Réglages</h1>
-  <h2>Compte</h2><p class="mut">Adresse publique de ton compte Hyperliquid. Elle ne donne aucun accès à tes fonds.</p><form id="setaddr"><input id="myaddr" value="${esc(cfg.addr)}" placeholder="Adresse 0x…" aria-label="Adresse de ton compte Hyperliquid" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off"><p class="short" id="addrerr" role="alert" hidden></p><button class="act">${cfg.addr ? "Changer d'adresse" : "Afficher mon compte"}</button></form>
+  <h2>Connexion rapide</h2><p class="mut">Comme sur le site mobile : scanne le QR code affiché par Hyperliquid sur ton ordinateur. L'adresse et la clé sont remplies d'un coup.</p><button class="act" id="qrb">Scanner le QR code</button><p class="mut">Un nouveau QR code remplace le précédent : l'appareil relié avec l'ancien est déconnecté.</p>
+  <h2>Compte</h2><p class="mut">Adresse publique de ton compte Hyperliquid. Elle ne donne aucun accès à tes fonds.</p><form id="setaddr"><input id="myaddr" value="${esc(cfg.addr)}" placeholder="Adresse 0x…" aria-label="Adresse de ton compte Hyperliquid" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off"><p class="short" id="addrerr" role="alert" hidden></p><button class="${cfg.addr ? "ghost" : "act"}">${cfg.addr ? "Changer d'adresse" : "Afficher mon compte"}</button></form>
   <h2>Clé API pour passer des ordres</h2>${key ? `<p>Clé active : ${short(keyAddr)}${ag ? ` (${esc(ag.name || "sans nom")}), valable jusqu'au ${new Date(ag.validUntil).toLocaleDateString("fr-FR")}` : ""}. Elle est enregistrée sur ce téléphone uniquement.</p>
   ${me.agents && !ag ? `<p class="short">Cette clé n'apparaît pas parmi les clés API de ce compte : vérifie que tu as collé la bonne.</p>` : ""}<button class="txt short" id="delkey">Supprimer la clé de ce téléphone</button>`
   : `<p class="mut">Crée une clé sur app.hyperliquid.xyz/API, puis colle ici sa clé privée. Elle permet de passer des ordres mais pas de retirer des fonds. Elle reste sur ce téléphone et n'est envoyée nulle part. Ne colle jamais la clé de ton wallet principal.</p>
@@ -750,11 +751,11 @@ let toastT; function toast(x) { const e = $("toast"); e.textContent = x; e.hidde
 // o = { title, html, label, tone, check() -> texte d'erreur, go() -> réponse, sync() -> { label }, after(ok) }
 let sh = null, busy = false;
 function sheet(o) {
-  sh = o; busy = false; $("st").textContent = o.title; $("sb").innerHTML = o.html; $("sr").textContent = "";
+  sh?.close?.(); sh = o; busy = false; $("st").textContent = o.title; $("sb").innerHTML = o.html; $("sr").textContent = "";
   const g = $("sgo"); g.hidden = !o.go; g.disabled = false; g.textContent = o.label || ""; g.className = "act " + (o.tone || ""); $("sx").textContent = o.go ? "Retour" : "Fermer"; $("sheet").hidden = false; syncSheet();
 }
 function syncSheet() { const x = sh?.sync?.(); if (x?.label) $("sgo").textContent = x.label }
-function closeSheet() { if (!busy) { $("sheet").hidden = true; sh = null } }
+function closeSheet() { if (!busy) { $("sheet").hidden = true; sh?.close?.(); sh = null } }
 const confirmSheet = (title, lines, label, go, tone = "") => sheet({ title, html: kv(lines.map(([a, b, c]) => [esc(a), esc(b), c])), label, go, tone });
 $("sx").onclick = closeSheet; $("sheet").onclick = e => { if (e.target.id === "sheet") closeSheet() };
 addEventListener("keydown", e => { if (e.key === "Escape") closeSheet() });
@@ -857,6 +858,41 @@ function pickPro() {
 }
 function pickGroup() { const m = market(ticket.coin); if (m) sheet({ title: "Regroupement des prix", html: groups(m).map((g, i) => `<button class="row" data-g="${i}"><b>${nfs(g.t)}</b>${i === grp ? ' <span class="mut">actuel</span>' : ""}</button>`).join(""), tap(b) { if (b.dataset.g) { grp = +b.dataset.g; book2 = { coin: "", b: [], a: [], t: 0 }; closeSheet(); paintBook(); feeds() } } }) }
 
+// ---------- connexion par le QR code du site Hyperliquid ----------
+// Le site crée une clé API nommée « Mobile QR » (ordres seulement, pas de retrait) et l'affiche dans un QR code : https://app.hyperliquid.xyz/trade#link=<base64 de {address, key}>.
+// L'image est lue sur le téléphone, rien n'est envoyé. La clé n'est gardée que si Hyperliquid confirme qu'elle appartient bien à ce compte.
+const QR_HOSTS = { "app.hyperliquid.xyz": false, "app.hyperliquid-testnet.xyz": true };
+function readLink(txt) {
+  let u; try { u = new URL(txt) } catch { return null } if (u.protocol !== "https:" || !(u.hostname in QR_HOSTS)) return null;
+  try { const d = JSON.parse(atob(new URLSearchParams(u.hash.slice(1)).get("link"))), addr = String(d.address).toLowerCase(), k = String(d.key); return /^0x[0-9a-f]{40}$/.test(addr) && validKey(k) ? { addr, key: k.startsWith("0x") ? k : "0x" + k, testnet: QR_HOSTS[u.hostname] } : null } catch { return null }
+}
+const loadQr = () => window.jsQR ? Promise.resolve() : new Promise((ok, ko) => { const e = document.createElement("script"); e.src = "jsqr.js"; e.onload = ok; e.onerror = () => ko(new Error("lecteur")); document.head.append(e) });
+function decode(src, w, h, max) { const k = Math.min(1, max / Math.max(w, h)), c = document.createElement("canvas"); c.width = Math.round(w * k); c.height = Math.round(h * k); const x = c.getContext("2d", { willReadFrequently: true }); x.drawImage(src, 0, 0, c.width, c.height); const i = x.getImageData(0, 0, c.width, c.height); return window.jsQR(i.data, i.width, i.height)?.data || "" }
+function askQr() {
+  let stream = null, off = false; const say = (t, bad) => { const e = $("qrm"); if (e) { e.textContent = t; e.className = bad ? "short" : "mut" } };
+  const found = txt => { const d = readLink(txt); if (!d) { say("Ce QR code n'est pas un QR de connexion Hyperliquid.", true); return false } off = true; linkAccount(d); return true };
+  sheet({ title: "Scanner le QR code Hyperliquid", close() { off = true; stream?.getTracks().forEach(t => t.stop()); stream = null },
+    html: `<p class="mut">Sur ton ordinateur, ouvre app.hyperliquid.xyz, touche l'icône ordinateur et téléphone en haut à droite, puis signe. Vise le QR code avec cet écran, pas avec l'appareil photo de l'iPhone.</p><div class="cam"><video id="qrv" playsinline muted></video></div><p class="mut" id="qrm" role="status">Ouverture de la caméra…</p><label class="ghost file">Lire une photo ou une capture du QR code<input type="file" id="qrf" accept="image/*"></label>`,
+    async input(t) { if (t.id !== "qrf" || !t.files[0]) return; say("Lecture de l'image…"); try { await loadQr(); const b = await createImageBitmap(t.files[0]); let x = ""; for (const m of [900, 1600, 500]) if (x = decode(b, b.width, b.height, m)) break; t.value = ""; if (!x) return say("Aucun QR code trouvé sur cette image. Cadre-le de plus près.", true); found(x) } catch { say("Cette image n'a pas pu être lue.", true) } } });
+  (async () => {
+    try {
+      await loadQr(); const m = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment", width: { ideal: 1280 } }, audio: false }); if (off) return m.getTracks().forEach(t => t.stop()); stream = m;
+      const v = $("qrv"); v.srcObject = m; await v.play(); say("Vise le QR code…"); let bad = "";
+      const loop = () => { if (off || !stream) return; if (v.videoWidth) { const x = decode(v, v.videoWidth, v.videoHeight, 720); if (x && x !== bad && found(x)) return; if (x) bad = x } setTimeout(loop, 180) }; loop();
+    } catch (e) { say(e.name === "NotAllowedError" ? "Caméra refusée. Autorise-la dans les réglages du téléphone, ou utilise une photo du QR code." : "Caméra indisponible. Utilise une photo du QR code.", true) }
+  })();
+}
+async function linkAccount(d) {
+  const a = addressOf(d.key), base = d.testnet ? TEST : MAIN, warn = t => sheet({ title: "Connexion impossible", html: `<p>${t}</p>` });
+  if (a === d.addr) return warn("Ce QR code contient la clé d'un wallet principal. Elle n'a pas été enregistrée.");
+  sheet({ title: "Vérification…", html: `<p class="mut">Hyperliquid confirme la clé.</p>` }); const mine = sh; let ag = null, up = false;
+  for (let i = 0; i < 3 && !ag; i++) { if (i) await new Promise(r => setTimeout(r, 1500)); try { ag = (await post({ type: "extraAgents", user: d.addr }, 20, true, base)).find(x => String(x.address).toLowerCase() === a && x.validUntil > Date.now()); up = true } catch {} }
+  if (sh !== mine) return;   // panneau fermé entre-temps
+  if (!ag) return warn(up ? "Cette clé n'est pas ou plus active sur ce compte. Affiche un nouveau QR code sur le site et recommence." : "Hyperliquid ne répond pas : rien n'a été enregistré.");
+  sheet({ title: "Connecter ce compte ?", local: true, label: "Connecter", html: kv([["Compte", short(d.addr)], ["Clé", esc(ag.name || "sans nom")], ["Valable jusqu'au", new Date(ag.validUntil).toLocaleDateString("fr-FR")], ["Réseau", d.testnet ? "Testnet, argent fictif" : "Mainnet, argent réel"], cfg.addr && cfg.addr !== d.addr ? ["Remplace", short(cfg.addr), "warn"] : null]) + `<p class="mut">Cette clé peut passer des ordres, pas retirer des fonds. Elle reste sur ce téléphone.</p>`,
+    go() { cfg.addr = d.addr; cfg.testnet = d.testnet; store.set("cfg", cfg); key = d.key; keyAddr = a; store.set("key", key); resetMe(); toast("Compte connecté"); go("ordre"); feeds(); loadMe(true); selectCoin(ticket.coin) } });
+}
+
 // ---------- gestes ----------
 function go(h) { if (route() === h) render(true); else location.hash = h }
 function enter() { const r = route(); feeds(); if (r === "compte" || r === "ordre" || r === "reglages") loadMe(!me.t || Date.now() - me.t > 6e4); if (r === "ordre") selectCoin(ticket.coin); else if (r === "choix") openPicker(); }
@@ -880,7 +916,7 @@ $("view").addEventListener("click", e => {
   if (b.classList.contains("grpb")) return pickGroup();
   if (b.id === "unit" || b.classList.contains("unitb")) { const m = market(ticket.coin), ref = refPx(m), x = num(ticket.size); ticket.unit = ticket.unit === "coin" ? "usd" : "coin"; store.set("unit", ticket.unit); if (x > 0) ticket.size = raw(ticket.unit === "coin" ? roundSz(x / ref, m.d) : +(x * ref).toFixed(2)); $("tform").innerHTML = vForm(); calc(); return paintBook() }
   if (d.fill === "mid") { const m = market(ticket.coin); ticket.px = raw(rp(m.mid, m)); $("lpx").value = ticket.px; return calc() }
-  const act = { pushbtn: pushToggle, pick: () => go("choix"), review, levb: askLever, levb2: askLever, pro: pickPro, closeall: askCloseAll, cancelall: askCancelAll, fav: () => { setFav(ticket.coin); paintHeadBox() }, emab: () => { store.set("ema", ema = !ema); paintPanel() }, tallb: () => { tall = !tall; paintPanel() },
+  const act = { pushbtn: pushToggle, qrb: askQr, pick: () => go("choix"), review, levb: askLever, levb2: askLever, pro: pickPro, closeall: askCloseAll, cancelall: askCancelAll, fav: () => { setFav(ticket.coin); paintHeadBox() }, emab: () => { store.set("ema", ema = !ema); paintPanel() }, tallb: () => { tall = !tall; paintPanel() },
     delkey: () => { key = keyAddr = ""; store.del("key"); me.agents = null; render(true) }, del: () => { const t = curTrader(); extra = extra.filter(x => x.id !== t.id); store.set("extra", extra); buildTraders(store.get("links", [])); go("traders") } }[b.id];
   if (act) return act();
   if (g === "ptab") { ptab = v; return paintPanel() } if (g === "iv") { store.set("iv", iv = v); paintPanel(); feeds(); return loadCandles() }
@@ -934,7 +970,7 @@ $("view").addEventListener("submit", e => {
 let push = { can: "serviceWorker" in navigator && "PushManager" in window && "Notification" in window, on: false, busy: false, err: "" }, pushCfg = null;
 const b64u = s => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
 const pushCfgLoad = async () => pushCfg ||= await (await fetch("push.json", { cache: "no-store" })).json();
-async function pushSend(sub) { await fetch("https://ntfy.sh/" + (await pushCfgLoad()).mailbox, { method: "POST", body: JSON.stringify(sub) }); store.set("pushT", Date.now()) }
+async function pushSend(sub) { await fetch("https://ntfy.sh/" + (await pushCfgLoad()).mailbox, { method: "POST", body: JSON.stringify(sub) }).then(r => { if (!r.ok) throw new Error("réponse " + r.status) }); store.set("pushT", Date.now()) }
 async function pushInit() {
   if (!push.can) return;
   try {
@@ -947,15 +983,18 @@ async function pushInit() {
   if (route() === "trades") render();
 }
 async function pushToggle() {
-  if (push.busy) return; push.busy = true; push.err = "";
+  if (push.busy) return; push.busy = true; push.err = ""; let step = "autorisation";
+  const ready = () => Promise.race([navigator.serviceWorker.ready, new Promise((_, ko) => setTimeout(() => ko(new Error("délai dépassé")), 1e4))]);
   try {
-    if (push.on) { const reg = await navigator.serviceWorker.ready, cur = await reg.pushManager.getSubscription(); if (cur) await cur.unsubscribe(); push.on = false }
+    if (push.on) { const cur = await (await ready()).pushManager.getSubscription(); if (cur) await cur.unsubscribe(); push.on = false }
     else {
       if (await Notification.requestPermission() !== "granted") throw stop("Les notifications sont refusées pour cette app. Autorise-les dans les réglages du téléphone, puis réessaie.");
-      const reg = await navigator.serviceWorker.ready, cfg = await pushCfgLoad();
-      await pushSend(await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64u(cfg.vapid) })); push.on = true;
+      step = "préparation"; const pm = (await ready()).pushManager, cfg = await pushCfgLoad(), opt = { userVisibleOnly: true, applicationServerKey: b64u(cfg.vapid) };
+      step = "abonnement Apple"; let sub;
+      try { sub = await pm.subscribe(opt) } catch { await (await pm.getSubscription())?.unsubscribe(); await new Promise(r => setTimeout(r, 800)); sub = await pm.subscribe(opt) }   // abonnement resté sur l'ancienne clé : on repart de zéro
+      step = "enregistrement"; await pushSend(sub); push.on = true;
     }
-  } catch (e) { push.err = e.sent === false ? e.message : "Activation impossible pour le moment. Réessaie dans un instant." }
+  } catch (e) { push.err = e.sent === false ? e.message : `Échec à l'étape « ${step} » : ${e.name}, ${e.message}` }
   push.busy = false; render(true);
 }
 const pushBox = () => !push.can ? `<p class="note">Pour recevoir les alertes en notification, installe l'app sur l'écran d'accueil (Partager, puis « Sur l'écran d'accueil ») et ouvre-la depuis son icône.</p>`
