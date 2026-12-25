@@ -1,6 +1,6 @@
 # Hyperliquid trading
 
-App web pour iPhone : ton compte Hyperliquid, le passage d'ordres, et le suivi des traders (positions, mouvements sur 24 h, copie d'une position).
+App web pour iPhone : ton compte Hyperliquid, le passage d'ordres, et le suivi des traders (positions, nouveaux trades de 1 M$ et plus, copie d'une position).
 
 ## Mise en ligne (GitHub Pages)
 
