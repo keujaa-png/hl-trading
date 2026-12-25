@@ -3,7 +3,7 @@ self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", e => e.waitUntil(self.clients.claim()));
 self.addEventListener("push", e => {
   let d = {}; try { d = e.data.json() } catch { d = { body: e.data ? e.data.text() : "" } }
-  e.waitUntil(self.registration.showNotification(d.title || "Hyperliquid trading", { body: d.body || "", icon: "icon.png", data: { url: d.url || "./#trades" } }));
+  e.waitUntil(self.registration.showNotification(d.title || "HL Trading", { body: d.body || "", icon: "icon.png", data: { url: d.url || "./#trades" } }));
 });
 self.addEventListener("notificationclick", e => {
   e.notification.close();

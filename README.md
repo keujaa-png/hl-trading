@@ -1,11 +1,22 @@
 # Hyperliquid trading
 
-App web pour iPhone : ton compte Hyperliquid, le passage d'ordres, et le suivi des traders (positions, nouveaux trades de 1 M$ et plus, copie d'une position).
+App web personnelle pour iPhone, non officielle et sans lien avec Hyperliquid : marchés, graphique, carnet et trades en direct, passage d'ordres, compte, et suivi des traders (positions, nouveaux trades de 1 M$ et plus, copie d'une position).
+
+## Écrans
+
+- Marchés : perps, actions, indices, matières et spot, avec recherche, tri et favoris.
+- Trade : graphique, carnet, derniers trades, ticket d'ordre, puis positions, ordres, soldes, TWAP, exécutions, funding et historique.
+- Traders et Alertes : suivi des traders et notifications.
+- Compte : valeur, PnL, marge, frais. Les réglages (adresse, clé API, glissement, réseau) sont derrière l'icône en haut à droite.
+
+Ordres : marché, limite (GTC, IOC, post only), stop et take (marché ou limite), stop suiveur, échelonné, TWAP, TP/SL, réduction seule, levier, marge croisée ou isolée, clôture partielle ou totale, inversion, modification et annulation. Chaque envoi passe par un écran de confirmation et expire au bout de 30 secondes.
+
+Pas dans l'app : dépôts et retraits (la clé API ne le permet pas), ordres « chase », TWAP avec prix de déclenchement ou prix limite (absents de l'API documentée).
 
 ## Mise en ligne (GitHub Pages)
 
 1. Crée un dépôt public sur GitHub, par exemple `hl-trading`.
-2. Dépose à la racine les fichiers de ce dossier : `index.html`, `app.js`, `hl.js`, `secp256k1.js`, `sha3.js`, `icon.png`, `manifest.webmanifest`.
+2. Dépose à la racine les fichiers de ce dossier.
 3. Dans Settings > Pages, choisis « Deploy from a branch », branche `main`, dossier `/ (root)`.
 4. L'app est à l'adresse `https://<ton-compte>.github.io/hl-trading/`.
 
@@ -15,22 +26,28 @@ Ouvre l'adresse dans Safari, touche Partager, puis « Sur l'écran d'accueil ».
 
 ## Réglage
 
+Dans Compte, icône des réglages :
+
 - Compte : colle l'adresse publique de ton compte Hyperliquid.
-- Ordres : crée une clé sur app.hyperliquid.xyz/API et colle sa clé privée dans l'onglet Compte. Elle peut passer des ordres, pas retirer des fonds. Elle reste dans le stockage de l'app sur le téléphone et n'est envoyée qu'à Hyperliquid, sous forme de signature.
+- Ordres : crée une clé sur app.hyperliquid.xyz/API et colle sa clé privée dans les réglages. Elle peut passer des ordres, pas retirer des fonds. Elle reste dans le stockage de l'app sur le téléphone et n'est envoyée qu'à Hyperliquid, sous forme de signature.
 - Ne colle jamais la clé de ton wallet principal.
 - Le réglage « Testnet » permet d'essayer avec de l'argent fictif.
 
 ## Notifications
 
-Dans l'onglet Trades, « Activer les notifications » abonne l'appareil (sur iPhone, l'app doit être installée sur l'écran d'accueil). La tâche GitHub Actions « Alertes traders » tourne toutes les 5 minutes environ, applique les règles de `tools/watch10.py` (les mêmes que pour ntfy) et envoie les notifications avec la clé du secret `VAPID_PRIVATE_KEY`. La clé publique et le nom de la boîte des abonnements sont dans `push.json`.
+Dans l'onglet Alertes, « Activer les notifications » abonne l'appareil (sur iPhone, l'app doit être installée sur l'écran d'accueil). La tâche GitHub Actions « Alertes traders » tourne toutes les 5 minutes environ, applique les règles de `tools/watch10.py` (les mêmes que pour ntfy) et envoie les notifications avec la clé du secret `VAPID_PRIVATE_KEY`. La clé publique et le nom de la boîte des abonnements sont dans `push.json`.
 
 ## Fichiers
 
 - `app.js` : écrans et logique. La liste des traders suivis est en haut du fichier.
-- `hl.js` : signature et envoi des ordres. Signatures vérifiées identiques au SDK Python officiel.
+- `hl.js` : signature et envoi des ordres. Signatures vérifiées identiques au SDK Python officiel, pour chaque type d'action.
+- `live.js` : flux en direct (WebSocket public de Hyperliquid).
+- `lightweight-charts.js` : TradingView Lightweight Charts 5.4.0 (copie exacte du paquet npm `lightweight-charts`, fichier dist/lightweight-charts.standalone.production.mjs, licence Apache 2.0).
 - `secp256k1.js` : noble-secp256k1 2.3.0 (copie exacte de github.com/paulmillr/noble-secp256k1, fichier index.js).
 - `sha3.js` : js-sha3 0.9.3 (copie exacte de github.com/emn178/js-sha3, fichier src/sha3.js).
 
-Les deux bibliothèques sont incluses dans le dépôt pour ne dépendre d'aucun serveur tiers.
+Les bibliothèques sont incluses dans le dépôt pour ne dépendre d'aucun serveur tiers.
 
-La page n'autorise de connexions que vers api.hyperliquid.xyz, api.hyperliquid-testnet.xyz, raw.githubusercontent.com et ntfy.sh (dépôt de l'abonnement aux notifications).
+La page n'autorise de connexions que vers api.hyperliquid.xyz et api.hyperliquid-testnet.xyz (HTTPS et WebSocket), raw.githubusercontent.com et ntfy.sh (dépôt de l'abonnement aux notifications).
+
+Après une modification de `app.js`, `hl.js` ou `live.js`, augmente le numéro `?v=` dans `index.html` et en haut de `app.js` : sinon le téléphone peut garder l'ancienne version quelques minutes.

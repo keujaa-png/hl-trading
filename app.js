@@ -1,4 +1,6 @@
-import { addressOf, validKey, exchange, wire, roundPx, roundSz } from "./hl.js";
+import { addressOf, validKey, exchange, wire, roundPx, roundSz, pxDec } from "./hl.js?v=3";
+import { createLive } from "./live.js?v=3";
+import { createChart, CandlestickSeries, HistogramSeries, LineSeries, CrosshairMode } from "./lightweight-charts.js";
 
 // ---------- traders suivis : [id, seuil d'alerte en $, compte principal, sous-comptes] ----------
 const BASE = [
@@ -56,7 +58,8 @@ function buildTraders(links = []) {
 buildTraders(store.get("links", []));
 
 // ---------- lecture de l'API, avec budget de requêtes (limite Hyperliquid : 1200 points/min par IP) ----------
-let used = [], active = 0; const queue = [];
+let used = store.get("used", []).filter(u => Date.now() - u[0] < 6e4), active = 0; const queue = [];   // gardé d'une ouverture à l'autre : la limite aussi
+addEventListener("pagehide", () => store.set("used", used.slice(-400)));
 function pump() {
   const now = Date.now(); used = used.filter(u => now - u[0] < 6e4);
   const sum = pen => used.reduce((s, u) => s + (u[2] && !pen ? 0 : u[1]), 0);   // u[2] : pénalité après un refus, ne freine que le suivi des traders
@@ -164,31 +167,47 @@ function mergeFeed() {   // l'historique reste sur ce téléphone, 14 jours
   if (ch || feed.length !== n) store.set("feed", feed);
 }
 
-// ---------- marchés (pour les ordres) ----------
+// ---------- marchés ----------
 const N = { false: { dex: null, mk: {} }, true: { dex: null, mk: {} } }, cur = () => N[!!cfg.testnet];
-let mkErr = "";
+let mkErr = "", cats = store.get("cats", {}), favs = store.get("favs", ["BTC", "ETH", "HYPE"]);
 async function dexNames() { const c = cur(); return c.dex ||= (await post({ type: "perpDexs" }, 20, true, net())).map(d => d ? d.name : "") }
+const ctxOf = x => ({ mid: +(x.midPx ?? x.markPx), mark: +x.markPx, oracle: +x.oraclePx, prev: +x.prevDayPx, vol: +x.dayNtlVlm, fund: +x.funding, oi: +x.openInterest });
 async function loadMarkets(dex) {
+  if (dex === "spot") return loadSpot();
   const c = cur(), di = (await dexNames()).indexOf(dex); if (di < 0) throw new Error("dex");
   const [meta, ctx] = await post({ type: "metaAndAssetCtxs", ...(dex ? { dex } : {}) }, 20, true, net());
+  if (meta.universe.length !== ctx.length) throw new Error("marchés");
   c.mk[dex] = { t: Date.now(), list: meta.universe.map((u, i) => ({   // n° d'actif : rang sur le dex principal, 100000 + 10000 × rang du dex + rang sinon
-    name: u.name, d: u.szDecimals, max: u.maxLeverage, iso: !!u.onlyIsolated || /isolated|nocross/i.test(u.marginMode || ""), off: !!u.isDelisted, id: di ? 100000 + di * 10000 + i : i,
-    mid: +(ctx[i].midPx ?? ctx[i].markPx), prev: +ctx[i].prevDayPx, vol: +ctx[i].dayNtlVlm })) };
+    name: u.name, d: u.szDecimals, max: u.maxLeverage, iso: !!u.onlyIsolated || /isolated|nocross/i.test(u.marginMode || ""), off: !!u.isDelisted, id: di ? 100000 + di * 10000 + i : i, col: meta.collateralToken || 0, ...ctxOf(ctx[i]) })) };
+  if (meta.collateralToken && !c.mk.spot) loadSpot().then(() => render(), () => {});
 }
-const dexOf = c => c.includes(":") ? c.split(":")[0] : "";
+async function loadSpot() {   // marchés au comptant : les prix sont rapprochés par nom, leur liste n'a pas le même ordre
+  const c = cur(), [meta, ctx] = await post({ type: "spotMetaAndAssetCtxs" }, 20, true, net()), by = new Map(ctx.map(x => [x.coin, x])), tk = c.tok = new Map(meta.tokens.map(t => [t.index, t]));
+  c.mk.spot = { t: Date.now(), list: meta.universe.map(u => {
+    const b = tk.get(u.tokens[0]), q = tk.get(u.tokens[1]), x = by.get(u.name);
+    return b && q && x ? { name: u.name, label: b.name, base: b.name, quote: q.name, d: b.szDecimals, id: 10000 + u.index, spot: true, max: 1, iso: false, off: false, ...ctxOf(x) } : null;
+  }).filter(Boolean) };
+}
+const dexOf = c => /^@\d+$|\//.test(c) ? "spot" : c.includes(":") ? c.split(":")[0] : "";
 const market = c => cur().mk[dexOf(c)]?.list.find(m => m.name === c);
+const quote = m => m.spot ? m.quote : m.col ? cur().tok?.get(m.col)?.name || "USD" : "USDC";
 async function refreshMids(dex, how = true) {
-  const d = await post({ type: "allMids", ...(dex ? { dex } : {}) }, 2, how, net()), k = cur().mk[dex]; if (!k) return;
+  const d = await post({ type: "allMids", ...(dex && dex !== "spot" ? { dex } : {}) }, 2, how, net()), k = cur().mk[dex]; if (!k) return;
   for (const m of k.list) if (d[m.name] != null) m.mid = +d[m.name];
   k.t = Date.now();
 }
 async function needMarket(c) { if (!market(c)) await loadMarkets(dexOf(c)); return market(c) }
 
 // ---------- ton compte ----------
-const fresh = () => ({ pos: {}, sum: {}, spot: null, orders: [], fills: null, agents: null, t: 0, err: "" });
-let me = fresh(), meGen = 0, meBusy = false, meWant = null, aad = null;
-function resetMe() { meGen++; me = fresh(); aad = null; mkErr = "" }
-const myPos = () => Object.values(me.pos).flat().sort((x, y) => y.v - x.v);
+const fresh = () => ({ pos: {}, sum: {}, bal: [], aam: null, mode: "", total: null, port: null, fees: null, orders: [], fills: null, agents: null, twaps: {}, funding: null, hist: null, t: 0, err: "" });
+let me = fresh(), softT = 0, meGen = 0, meBusy = false, meWant = null, aad = null;
+function resetMe() { meGen++; softT = 0; me = fresh(); aad = null; mkErr = "" }
+const mapMine = d => (d.assetPositions || []).map(({ position: p }) => ({
+  c: p.coin, sz: +p.szi, v: +p.positionValue, e: +p.entryPx, u: +p.unrealizedPnl, lev: p.leverage?.value, iso: p.leverage?.type === "isolated", liq: p.liquidationPx ? +p.liquidationPx : null, mu: +p.marginUsed, fund: -(p.cumFunding?.sinceOpen || 0)
+})).filter(p => p.sz);
+const myPos = () => Object.values(me.pos).flat().sort((x, y) => y.v - x.v), posOf = c => myPos().find(p => p.c === c);
+const bal = n => { const b = me.bal.find(b => b.coin === n); return b ? Math.max(0, +b.total - +b.hold) : 0 };
+const standard = () => me.mode === "disabled" || me.mode === "default";
 async function loadMe(full) {
   if (!cfg.addr) return;
   if (meBusy) { meWant = full || meWant; return }
@@ -197,125 +216,258 @@ async function loadMe(full) {
     const all = await dexNames(); full ||= !me.t;
     const dl = full ? all : [...new Set(["", ...Object.keys(me.pos).filter(d => me.pos[d].length)])];
     const st = await Promise.all(dl.map(d => post({ type: "clearinghouseState", ...u(d) }, 2, true, b)));
-    let x = null;
+    let x = null, soft = [];
     if (full) {
-      const od = [...new Set(["", "xyz", ...dl.filter((d, i) => st[i].assetPositions?.length)])].filter(d => all.includes(d));
-      x = await Promise.all([post({ type: "spotClearinghouseState", user: a }, 2, true, b), post({ type: "userFills", user: a, aggregateByTime: true }, 20, true, b),
-        key ? post({ type: "extraAgents", user: a }, 20, true, b) : null, ...od.map(d => post({ type: "frontendOpenOrders", ...u(d) }, 20, true, b))]);
+      const more = Date.now() - softT > 12e4; if (more) softT = Date.now();   // mode du compte, historique et clés : toutes les 2 minutes
+      const od = [...new Set(["", "xyz", dexOf(ticket.coin), ...dl.filter((d, i) => st[i].assetPositions?.length)])].filter(d => all.includes(d)), opt = (q, w) => post({ ...q, user: a }, w, true, b).catch(() => null);
+      [x, soft] = await Promise.all([
+        Promise.all([post({ type: "spotClearinghouseState", user: a }, 2, true, b), post({ type: "userFills", user: a, aggregateByTime: true }, 20, true, b), ...od.map(d => post({ type: "frontendOpenOrders", ...u(d) }, 20, true, b))]),
+        Promise.all(more ? [opt({ type: "userAbstraction" }, 20), opt({ type: "portfolio" }, 20), me.fees ? null : opt({ type: "userFees" }, 20), key ? opt({ type: "extraAgents" }, 20) : null] : [])]);
     }
     if (g !== meGen) return;
-    dl.forEach((d, i) => { me.pos[d] = mapPos(st[i]); me.sum[d] = { v: +st[i].marginSummary.accountValue, m: +st[i].marginSummary.totalMarginUsed, w: +st[i].withdrawable } });
+    dl.forEach((d, i) => { const s = st[i], n = v => +v || 0; me.pos[d] = mapMine(s);
+      me.sum[d] = { v: n(s.marginSummary.accountValue), m: n(s.marginSummary.totalMarginUsed), n: n(s.marginSummary.totalNtlPos), w: n(s.withdrawable), cv: n(s.crossMarginSummary?.accountValue), mm: n(s.crossMaintenanceMarginUsed) } });
     if (x) {
-      const c = (x[0].balances || []).find(b => b.coin === "USDC"); me.spot = c ? { total: +c.total, hold: +c.hold } : null;
-      me.fills = x[1].filter(f => isPerp(f.coin)).sort((p, q) => q.time - p.time).slice(0, 20); me.agents = x[2]; me.orders = x.slice(3).flat();
+      me.bal = x[0].balances || []; me.aam = x[0].tokenToAvailableAfterMaintenance ? new Map(x[0].tokenToAvailableAfterMaintenance.map(([k, v]) => [k, +v])) : null;
+      me.fills = x[1].sort((p, q) => q.time - p.time).slice(0, 100); me.orders = [...new Map(x.slice(2).flat().map(o => [o.oid, o])).values()].sort((p, q) => q.timestamp - p.timestamp);
+      if (typeof soft[0] === "string") me.mode = soft[0];
+      if (soft[1]) { me.port = Object.fromEntries(soft[1]); me.total = +(me.port.day?.accountValueHistory?.at(-1)?.[1] ?? NaN) }
+      if (soft[2]) me.fees = { t: +soft[2].userCrossRate, m: +soft[2].userAddRate };
+      if (soft[3]) me.agents = soft[3];
+      if ([...me.orders, ...me.fills].some(o => dexOf(o.coin) === "spot") && !cur().mk.spot) loadSpot().then(() => render(), () => {});
     }
     me.t = Date.now(); me.err = "";
   } catch { if (g === meGen) me.err = "Hyperliquid ne répond pas. " + (me.t ? "Ton compte affiché date de " + hms(me.t) + "." : "Touche Actualiser pour réessayer.") }
   finally { meBusy = false }
-  if (route() === "compte") render();
+  if (["compte", "ordre", "reglages"].includes(route())) render();
   if (meWant !== null) { const w = meWant; meWant = null; loadMe(w) }
 }
-
-// ---------- graphique en chandeliers ----------
-const IV = { "5m": 3e5, "15m": 9e5, "1h": 36e5, "4h": 144e5, "1d": 864e5 };
-let iv = store.get("iv", "15m"), candles = { k: "", list: [], t: 0 }, cBusy = "";
-async function loadCandles() {
-  const c = ticket.coin, k = c + "|" + iv + "|" + cfg.testnet, now = Date.now(); if (cBusy === k) return; cBusy = k;
-  if (candles.k !== k) { candles = { k, list: [], t: 0 }; drawChart() }
+async function loadExtra(tab) {   // onglets lus à la demande ; le funding est lu par fenêtres, car Hyperliquid ne renvoie que les 500 premiers paiements d'une période
+  const g = meGen, a = cfg.addr; if (!a) return;
   try {
-    const d = await post({ type: "candleSnapshot", req: { coin: c, interval: iv, startTime: now - 90 * IV[iv], endTime: now } }, 22, true, net());
-    if (candles.k === k) { candles.list = d.map(x => ({ t: x.t, o: +x.o, h: +x.h, l: +x.l, c: +x.c })); candles.t = now; candles.err = false }
-  } catch { if (candles.k === k) { candles.err = true; candles.t = now } }
-  if (cBusy === k) cBusy = ""; drawChart();
+    if (tab === "funding") { let d = []; for (const h of [6, 48, 336]) { d = await post({ type: "userFunding", user: a, startTime: Date.now() - h * 36e5 }, 20, true, net()); if (d.length >= 100) break } if (g === meGen) me.funding = d.map(x => ({ t: x.time, c: x.delta.coin, v: +x.delta.usdc, r: +x.delta.fundingRate, sz: +x.delta.szi })).sort((x, y) => y.t - x.t).slice(0, 100) }
+    if (tab === "hist") { const d = await post({ type: "historicalOrders", user: a }, 20, true, net()), seen = new Set(); if (g === meGen) me.hist = d.sort((x, y) => y.statusTimestamp - x.statusTimestamp).filter(x => !seen.has(x.order.oid) && seen.add(x.order.oid)).slice(0, 100) }
+  } catch { if (g === meGen) me[tab] ||= [] }
+  paintAcct();
 }
-function drawChart() {
-  const el = $("chart"); if (!el) return;
-  const m = market(ticket.coin), l = candles.k.startsWith(ticket.coin + "|") ? candles.list.slice(-80) : [];
-  const W = Math.round(el.getBoundingClientRect().width) || 343, H = 230, R = 64, pw = W - R, ph = H - 28;
-  el.setAttribute("viewBox", `0 0 ${W} ${H}`);
-  if (!l.length) { el.innerHTML = `<text x="${W / 2}" y="${H / 2}" text-anchor="middle" fill="var(--mut)" font-size="14">${candles.err ? "Graphique indisponible pour le moment" : "Lecture du graphique…"}</text>`; return }
-  const last = l.at(-1); if (m?.mid > 0 && Date.now() - last.t < 2 * IV[iv]) { last.c = m.mid; last.h = Math.max(last.h, m.mid); last.l = Math.min(last.l, m.mid) }
-  const mine = cfg.addr ? myPos().find(p => p.c === ticket.coin) : null;
-  let lo = Math.min(...l.map(x => x.l)), hi = Math.max(...l.map(x => x.h)); const pad = (hi - lo || hi * 0.01) * 0.06; lo -= pad; hi += pad;
-  const y = v => +(6 + ph * (hi - v) / (hi - lo)).toFixed(1), st = pw / l.length, bw = Math.max(1, st * 0.62), fmt = v => v.toLocaleString("fr-FR", { maximumSignificantDigits: 5 });
-  const grid = [0.1, 0.37, 0.63, 0.9].map(f => { const v = hi - (hi - lo) * f; return `<line x1="0" x2="${pw}" y1="${y(v)}" y2="${y(v)}" stroke="var(--line)"/><text x="${pw + 6}" y="${y(v) + 4}" fill="var(--mut)" font-size="12">${fmt(v)}</text>` }).join("");
-  const body = l.map((x, i) => { const cx = +(st * i + st / 2).toFixed(1), col = `var(--${x.c >= x.o ? "long" : "short"})`;
-    return `<line x1="${cx}" x2="${cx}" y1="${y(x.h)}" y2="${y(x.l)}" stroke="${col}"/><rect x="${(cx - bw / 2).toFixed(1)}" y="${y(Math.max(x.o, x.c))}" width="${bw.toFixed(1)}" height="${Math.max(1, Math.abs(y(x.o) - y(x.c))).toFixed(1)}" fill="${col}"/>` }).join("");
-  const when = t => { const d = new Date(t); return IV[iv] >= 144e5 ? d.toLocaleDateString("fr-FR", { day: "numeric", month: "short" }) : IV[iv] >= 36e5 ? `${d.getDate()}/${d.getMonth() + 1} ${hm(t)}` : hm(t) };
-  const times = [0.16, 0.5, 0.84].map(f => `<text x="${Math.round(pw * f)}" y="${H - 5}" text-anchor="middle" fill="var(--mut)" font-size="12">${when(l[Math.round((l.length - 1) * f)].t)}</text>`).join("");
-  const mark = (v, col, txt) => v > lo && v < hi ? `<line x1="0" x2="${pw}" y1="${y(v)}" y2="${y(v)}" stroke="${col}" stroke-dasharray="4 3"/><rect x="${pw}" y="${y(v) - 9}" width="${R}" height="18" fill="${col}"/><text x="${pw + 6}" y="${y(v) + 4}" fill="var(--bg)" font-size="12" font-weight="600">${txt}</text>` : "";
-  el.innerHTML = grid + body + times + (mine ? mark(mine.e, "var(--ink)", "Entrée") : "") + mark(last.c, `var(--${last.c >= last.o ? "long" : "short"})`, fmt(last.c));
+
+// ---------- flux en direct ----------
+const soonT = {}, soon = (k, fn, ms = 150) => { soonT[k] ||= setTimeout(() => { delete soonT[k]; fn() }, ms) };
+let book2 = { coin: "", b: [], a: [], t: 0 }, tape = { coin: "", l: [] }, bboT = 0, grp = 0;
+const live = createLive((ch, d) => {
+  const c = ticket.coin, m = market(c);
+  if (ch === "bbo" && d.coin === c && m) { const [b, a] = d.bbo; if (b && a) { m.mid = (+b.px + +a.px) / 2; bboT = Date.now(); cur().mk[dexOf(c)].t = bboT; tickCandle(m.mid); soon("head", paintHead, 200) } }
+  else if (/^active(Spot)?AssetCtx$/.test(ch) && d.coin === c && m) { const x = ctxOf(d.ctx); if (Date.now() - bboT < 5e3) delete x.mid; for (const k in x) if (!isNaN(x[k])) m[k] = x[k]; soon("head", paintHead, 200) }
+  else if (ch === "l2Book" && d.coin === c) { const f = l => l.map(x => [+x.px, +x.sz]); book2 = { coin: c, b: f(d.levels[0]), a: f(d.levels[1]), t: Date.now() }; soon("book", paintBook) }
+  else if (ch === "trades") { const l = d.filter(x => x.coin === c); if (!l.length) return; if (tape.coin !== c) tape = { coin: c, l: [] }; tape.l = [...l.map(x => ({ p: +x.px, s: +x.sz, t: x.time, b: x.side === "B" })), ...tape.l].sort((x, y) => y.t - x.t).slice(0, 40); soon("tape", paintTape, 250) }
+  else if (ch === "candle") { for (const x of Array.isArray(d) ? d : [d]) if (x.s === c && x.i === iv) putCandle({ t: x.t, o: +x.o, h: +x.h, l: +x.l, c: +x.c, v: +x.v }) }
+  else if (ch === "orderUpdates") soon("me", () => loadMe(true), 700);
+  else if (ch === "userFills" && !d.isSnapshot && d.fills?.length) { const f = d.fills.at(-1); toast(`${DIR[f.dir] || f.dir} ${coin(f.coin)} : ${nfs(d.fills.filter(x => x.oid === f.oid).reduce((s, x) => s + +x.sz, 0))} à ${pf(+f.px, market(f.coin))}`); soon("me", () => loadMe(true), 700) }
+  else if (ch === "twapStates") { me.twaps[d.dex || ""] = d.states || []; soon("acct", paintAcct, 300) }
+}, () => { if (route() === "ordre") loadCandles() });
+const groups = m => {   // regroupements de prix proposés par Hyperliquid, selon le prix du marché
+  if (!(m?.mid > 0)) return [{ s: 0, t: 0 }];
+  const e = Math.floor(Math.log10(m.mid)) - 4, min = 10 ** -pxDec(m.d, m.spot), T = k => +(k * 10 ** e).toPrecision(2);
+  return [{ s: 0, t: Math.max(T(1), min) }, ...[[5, 2], [5, 5], [4], [3], [2]].map(([s, n], i) => ({ s, n, t: T([2, 5, 10, 100, 1000][i]) })).filter(g => g.t > Math.max(T(1), min) * 1.01)];
+};
+function feeds() {   // flux utiles à l'écran affiché
+  const r = route(), l = [], c = ticket.coin, a = cfg.addr;
+  if (r === "ordre" && market(c)) {
+    const g = groups(market(c))[grp] || { s: 0 };
+    l.push({ type: "bbo", coin: c }, { type: "activeAssetCtx", coin: c }, { type: "l2Book", coin: c, ...(g.s ? { nSigFigs: g.s } : {}), ...(g.n ? { mantissa: g.n } : {}) }, { type: "candle", coin: c, interval: iv }, { type: "trades", coin: c });
+  }
+  if (a && (r === "ordre" || r === "compte")) { l.push({ type: "orderUpdates", user: a }, { type: "userFills", user: a }, { type: "twapStates", user: a, dex: "" }); const d = dexOf(c); if (d && d !== "spot") l.push({ type: "twapStates", user: a, dex: d }) }
+  live.set(net().replace("https", "wss") + "/ws", l);
+}
+
+// ---------- graphique (TradingView Lightweight Charts) ----------
+const IV = { "1m": 6e4, "3m": 18e4, "5m": 3e5, "15m": 9e5, "30m": 18e5, "1h": 36e5, "2h": 72e5, "4h": 144e5, "8h": 288e5, "12h": 432e5, "1d": 864e5, "3d": 2592e5, "1w": 6048e5, "1M": 26784e5 };
+const IVN = { "1h": "1 h", "2h": "2 h", "4h": "4 h", "8h": "8 h", "12h": "12 h", "1d": "1 j", "3d": "3 j", "1w": "1 sem.", "1M": "1 mois" };
+let iv = IV[store.get("iv", "15m")] ? store.get("iv", "15m") : "15m", ema = store.get("ema", false), tall = false, candles = { k: "", list: [], t: 0 }, cBusy = "", ch = null;
+const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim(), TZ = -new Date().getTimezoneOffset() * 60, ct = t => Math.floor(t / 1000) + TZ;
+const cndl = x => ({ time: ct(x.t), open: x.o, high: x.h, low: x.l, close: x.c }), vbar = x => ({ time: ct(x.t), value: x.v || 0, color: css(x.c >= x.o ? "--long" : "--short") + "55" });
+const cKey = () => ticket.coin + "|" + iv + "|" + cfg.testnet, mapC = d => d.map(x => ({ t: x.t, o: +x.o, h: +x.h, l: +x.l, c: +x.c, v: +x.v }));
+async function loadCandles() {
+  const c = ticket.coin, k = cKey(), now = Date.now(); if (cBusy === k) return; cBusy = k;
+  if (candles.k !== k) { candles = { k, list: [], t: 0, end: false }; drawChart(true) }
+  try {
+    const d = mapC(await post({ type: "candleSnapshot", req: { coin: c, interval: iv, startTime: Math.max(0, now - 400 * IV[iv]), endTime: now } }, 27, true, net()));
+    if (candles.k === k) { const first = !candles.list.length, old = d.length ? candles.list.filter(x => x.t < d[0].t) : candles.list; candles.list = [...old, ...d]; candles.t = now; candles.err = false; if (cBusy === k) cBusy = ""; return drawChart(first) }
+  } catch { if (candles.k === k) { candles.err = true; candles.t = now } }
+  if (cBusy === k) cBusy = ""; chartNote();
+}
+async function olderCandles() {
+  const k = candles.k, f = candles.list[0]?.t; if (!f || candles.end || candles.more) return; candles.more = true;
+  try {
+    const d = mapC(await post({ type: "candleSnapshot", req: { coin: ticket.coin, interval: iv, startTime: Math.max(0, f - 500 * IV[iv]), endTime: f - 1 } }, 29, true, net())).filter(x => x.t < f);
+    if (candles.k === k) { if (!d.length) candles.end = true; else { candles.list = [...d, ...candles.list]; drawChart(false) } }
+  } catch {} finally { candles.more = false }
+}
+function putCandle(x) {
+  if (candles.k !== cKey() || !candles.list.length) return; const l = candles.list, z = l.at(-1);
+  if (x.t < z.t) return; x.t === z.t ? l[l.length - 1] = x : l.push(x); updBar(x);
+}
+function tickCandle(p) { const z = candles.k === cKey() && candles.list.at(-1); if (!z || Date.now() - z.t > IV[iv] * 1.05) return; z.c = p; z.h = Math.max(z.h, p); z.l = Math.min(z.l, p); updBar(z) }
+const EMAS = [[20, "#f2c14e"], [50, "#7aa7ff"], [200, "#c792ea"]];
+function emaOf(l, n) { let e = null; const k = 2 / (n + 1), o = []; l.forEach((x, i) => { e = e === null ? x.c : x.c * k + e * (1 - k); if (i >= n - 1) o.push({ time: ct(x.t), value: e }) }); return o }
+function updBar(x) { if (!ch || ch.k !== candles.k) return; try { ch.candle.update(cndl(x)); ch.vol.update(vbar(x)) } catch { drawChart(false) } legend() }
+function mountChart() {   // le même graphique est conservé d'un affichage à l'autre
+  const slot = $("chart"); if (!slot) return;
+  if (!ch) {
+    const el = document.createElement("div"); el.id = "chartbox"; const mut = css("--mut"), line = css("--grid");
+    const chart = createChart(el, { autoSize: true, layout: { background: { color: "transparent" }, textColor: mut, fontSize: 11, attributionLogo: true, fontFamily: "-apple-system,Inter,sans-serif" }, grid: { vertLines: { color: line }, horzLines: { color: line } },
+      rightPriceScale: { borderVisible: false, scaleMargins: { top: .08, bottom: .22 } }, timeScale: { borderVisible: false, timeVisible: true, rightOffset: 4, barSpacing: 6 }, crosshair: { mode: CrosshairMode.Normal }, handleScroll: { vertTouchDrag: false }, localization: { locale: "fr-FR" } });
+    const up = css("--long"), dn = css("--short"), candle = chart.addSeries(CandlestickSeries, { upColor: up, downColor: dn, wickUpColor: up, wickDownColor: dn, borderVisible: false });
+    const vol = chart.addSeries(HistogramSeries, { priceScaleId: "v", priceFormat: { type: "volume" }, lastValueVisible: false, priceLineVisible: false }); chart.priceScale("v").applyOptions({ scaleMargins: { top: .84, bottom: 0 } });
+    const lines = EMAS.map(([, color]) => chart.addSeries(LineSeries, { color, lineWidth: 1, lastValueVisible: false, priceLineVisible: false, crosshairMarkerVisible: false }));
+    ch = { el, chart, candle, vol, lines, marks: [], sig: "", k: "" };
+    chart.timeScale().subscribeVisibleLogicalRangeChange(r => { if (r && r.from < 15) olderCandles() });
+    chart.subscribeCrosshairMove(p => { ch.hover = p.time ? candles.list.find(x => ct(x.t) === p.time) : null; legend() });
+  }
+  if (ch.el.parentElement !== slot) slot.prepend(ch.el);
+}
+function drawChart(reset) {
+  mountChart(); if (!ch) return;
+  const m = market(ticket.coin), l = candles.k === cKey() ? candles.list : [], r = reset ? null : ch.chart.timeScale().getVisibleRange();
+  const d = m ? decOf(m) : 2; ch.candle.applyOptions({ priceFormat: { type: "custom", minMove: 10 ** -d, formatter: v => nf(v, d) } });
+  ch.k = candles.k; ch.candle.setData(l.map(cndl)); ch.vol.setData(l.map(vbar)); ch.lines.forEach((s, i) => s.setData(ema ? emaOf(l, EMAS[i][0]) : []));
+  if (l.length) { if (reset) ch.chart.timeScale().setVisibleLogicalRange({ from: l.length - 70, to: l.length + 4 }); else if (r) try { ch.chart.timeScale().setVisibleRange(r) } catch {} }
+  ch.sig = ""; marks(); legend(); chartNote();
+}
+function chartNote() { const n = $("cnote"); if (n) { n.hidden = candles.k === cKey() && candles.list.length > 0; n.textContent = candles.err ? "Graphique indisponible pour le moment" : "Lecture du graphique…" } }
+function legend() {
+  const e = $("ohlc"), x = ch?.hover || candles.list.at(-1), m = market(ticket.coin); if (!e) return; if (!x || !m || candles.k !== cKey()) { e.textContent = ""; return }
+  const c = (x.c / x.o - 1) * 100; e.innerHTML = [["O", x.o], ["H", x.h], ["B", x.l], ["C", x.c]].map(([a, v]) => `${a} <b class="${cls(c)}">${pf(v, m)}</b>`).join(" ") + ` <b class="${cls(c)}">${pct(c)}</b>`;
+}
+function marks() {   // entrée, liquidation et ordres en attente, dessinés sur le graphique
+  if (!ch) return; const c = ticket.coin, p = posOf(c), l = [];
+  if (p) { l.push([p.e, "--ink", `${side(p.sz)} ${nfs(Math.abs(p.sz))}`]); if (p.liq) l.push([p.liq, "--warn", "Liq."]) }
+  for (const o of me.orders) if (o.coin === c && +(o.isTrigger ? o.triggerPx : o.limitPx) > 0) { const tp = /^Take/.test(o.orderType); l.push([o.isTrigger ? +o.triggerPx : +o.limitPx, o.side === "B" ? "--long" : "--short", o.isTrigger ? tp ? "TP" : "SL" : (o.side === "B" ? "Achat " : "Vente ") + nfs(+o.sz)]) }
+  const sig = JSON.stringify(l); if (sig === ch.sig) return; ch.sig = sig;
+  ch.marks.forEach(x => ch.candle.removePriceLine(x)); ch.marks = l.map(([price, col, title]) => ch.candle.createPriceLine({ price, color: css(col), lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title }));
 }
 
 // ---------- ticket d'ordre ----------
-let ticket = { coin: store.get("coin", "BTC"), side: 1, type: "market", usd: "", px: "", lev: "", cross: true, ro: false, tp: "", sl: "", src: "" }, pickQ = "";
+const TYPES = { market: "Marché", limit: "Limite", smkt: "Stop marché", slim: "Stop limite", tmkt: "Take marché", tlim: "Take limite", trail: "Stop suiveur", scale: "Échelonné", twap: "TWAP" };
+const HELP = { smkt: "Ordre au marché quand le prix atteint le déclenchement, contre toi.", slim: "Ordre limite placé quand le prix atteint le déclenchement, contre toi.", tmkt: "Ordre au marché quand le prix atteint le déclenchement, en ta faveur.", tlim: "Ordre limite placé quand le prix atteint le déclenchement, en ta faveur.", trail: "Stop au marché qui suit le prix et se déclenche quand il se retourne de l'écart choisi.", scale: "Plusieurs ordres limite répartis entre deux prix.", twap: "Gros ordre découpé en petits ordres au marché, à intervalles réguliers." };
+let ticket = { coin: store.get("coin", "BTC"), side: 1, type: "market", unit: store.get("unit", "usd"), size: "", pct: 0, px: "", trig: "", lev: "", cross: true, ro: false, tpsl: false, tp: "", sl: "", tif: "Gtc", s0: "", s1: "", n: "5", skew: "1", min: "30", rnd: false, gap: "1", act: "", src: "" }, pickQ = "", pickCat = "tous", pickSort = "vol";
 async function selectCoin(c) {
-  if (c !== ticket.coin) { ticket.coin = c; ticket.px = ticket.tp = ticket.sl = ""; ticket.lev = ""; aad = null; store.set("coin", c) }
+  if (c !== ticket.coin) { Object.assign(ticket, { coin: c, px: "", trig: "", tp: "", sl: "", s0: "", s1: "", lev: "", size: "", pct: 0, act: "" }); aad = null; grp = 0; book2 = { coin: "", b: [], a: [], t: 0 }; tape = { coin: "", l: [] }; store.set("coin", c) }
   const k = cur().mk[dexOf(c)];
   if (!k || Date.now() - k.t > 6e4) { try { await loadMarkets(dexOf(c)); mkErr = market(c) ? "" : "Ce marché n'existe pas sur ce réseau." } catch { mkErr = "Hyperliquid ne répond pas. Touche Actualiser pour réessayer." } }
-  if (c === ticket.coin) { render(); loadAad(); loadCandles() }
+  if (c === ticket.coin) { const m = market(c); if (m?.spot && !SPOT.includes(ticket.type)) ticket.type = "market"; render(true); feeds(); loadAad(); loadCandles() }
 }
 async function loadAad() {   // levier actuel et marge disponible sur ce marché
-  const c = ticket.coin; if (!cfg.addr) return;
+  const c = ticket.coin; if (!cfg.addr || market(c)?.spot) return;
   try {
     const d = await post({ type: "activeAssetData", user: cfg.addr, coin: c }, 20, true, net()); if (c !== ticket.coin) return;
     aad = { coin: c, lev: d.leverage.value, cross: d.leverage.type === "cross", avail: d.availableToTrade.map(Number) };
-    if (!ticket.lev) { ticket.lev = String(aad.lev); ticket.cross = aad.cross; if (route() === "ordre") render() } else live();
+    if (!ticket.lev) { ticket.lev = String(aad.lev); ticket.cross = aad.cross; if (route() === "ordre") render() } else calc();
   } catch {}
 }
+const SPOT = ["market", "limit", "scale", "twap"], needPx = () => ["limit", "slim", "tlim"].includes(ticket.type), needTrig = () => ["smkt", "slim", "tmkt", "tlim"].includes(ticket.type);
 const num = s => { const x = parseFloat(String(s).replace(/\s/g, "").replace(",", ".")); return isFinite(x) ? x : 0 };
+const levOf = m => Math.min(m.max, Math.max(1, Math.round(num(ticket.lev)) || Math.min(20, m.max))), rp = (x, m) => roundPx(x, m.d, m.spot);
+function refPx(m) {
+  const t = ticket; if (t.type === "scale") { const a = num(t.s0), b = num(t.s1); return a && b ? (a + b) / 2 : m.mid }
+  return (needPx() && rp(num(t.px), m)) || (needTrig() && rp(num(t.trig), m)) || m.mid;
+}
+function maxNtl(m, ref) {   // valeur maximale de l'ordre
+  if (m.spot) return ticket.side > 0 ? bal(m.quote) * 0.999 : bal(m.base) * ref;
+  if (ticket.ro) { const p = posOf(m.name); return p && Math.sign(p.sz) !== ticket.side ? Math.abs(p.sz) * ref : 0 }
+  if (aad?.coin !== m.name) return 0; const lev = levOf(m);
+  return aad.avail[ticket.side > 0 ? 0 : 1] * lev / (1 + lev * 0.0008);   // garde de quoi payer les frais
+}
+function sizeOf(m, ref) {
+  if (ticket.ro && ticket.pct >= 100) { const p = posOf(m.name); if (p && Math.sign(p.sz) !== ticket.side) return Math.abs(p.sz) }
+  const x = num(ticket.size); return x > 0 && ref > 0 ? roundSz(ticket.unit === "coin" ? x : x / ref, m.d) : 0;
+}
+function scaleOrders(m, sz) {   // prix répartis régulièrement, taille du dernier ordre = taille du premier × rapport
+  const n = Math.round(num(ticket.n)), a = num(ticket.s0), b = num(ticket.s1), k = num(ticket.skew) || 1, w = Array.from({ length: n }, (_, i) => 1 + (k - 1) * i / (n - 1)), W = w.reduce((x, y) => x + y, 0);
+  return w.map((x, i) => ({ p: rp(a + (b - a) * i / (n - 1), m), s: roundSz(sz * x / W, m.d) }));
+}
 function buildOrder() {
-  const m = market(ticket.coin); if (!m) return { err: "Marché introuvable." };
+  const m = market(ticket.coin), t = ticket; if (!m) return { err: "Marché introuvable." };
   if (m.off) return { err: "Ce marché est retiré de la cote." };
-  const buy = ticket.side > 0, lim = ticket.type === "limit", u = num(ticket.usd), ref = lim ? roundPx(num(ticket.px), m.d) : m.mid;
-  if (!(ref > 0)) return { err: lim ? "Indique un prix limite." : "Prix du marché indisponible." };
-  const sz = u > 0 ? roundSz(u / ref, m.d) : 0;
-  if (!(sz > 0) || sz * ref < 10) return { err: "La taille minimale d'un ordre est de 10 $." };
-  const lev = Math.round(num(ticket.lev)), tp = num(ticket.tp), sl = num(ticket.sl);
-  if (!ticket.ro && !(lev >= 1 && lev <= m.max)) return { err: `Le levier doit être compris entre 1 et ${m.max}.` };
-  if (ticket.ro && (tp || sl)) return { err: "Un ordre en réduction seule ne prend pas de take profit ni de stop loss." };
+  if (m.spot && !SPOT.includes(t.type)) return { err: "Ce type d'ordre n'est pas disponible au comptant." };
+  const buy = t.side > 0, px_ = needPx() ? rp(num(t.px), m) : 0, trig = needTrig() ? rp(num(t.trig), m) : 0, ro = !m.spot && t.ro;
+  if (!(m.mid > 0)) return { err: "Prix du marché indisponible." };
+  if (needTrig() && !(trig > 0)) return { err: "Indique un prix de déclenchement." };
+  if (needPx() && !(px_ > 0)) return { err: "Indique un prix limite." };
+  if (needTrig()) { const stop = t.type[0] === "s", up = stop === buy; if (up ? trig <= m.mid : trig >= m.mid) return { err: `Un ${stop ? "stop" : "take"} ${buy ? "à l'achat" : "à la vente"} se déclenche ${up ? "au-dessus" : "en dessous"} du prix actuel (${pf(m.mid, m)}).` } }
+  if (t.type === "scale") {
+    const n = Math.round(num(t.n)), k = num(t.skew); if (!(num(t.s0) > 0 && num(t.s1) > 0) || num(t.s0) === num(t.s1)) return { err: "Indique un prix de début et un prix de fin différents." };
+    if (!(n >= 2 && n <= 50)) return { err: "Choisis entre 2 et 50 ordres." }; if (!(k >= 0.1 && k <= 10)) return { err: "Le rapport de taille doit être compris entre 0,1 et 10." };
+  }
+  const min = Math.round(num(t.min)); if (t.type === "twap" && !(min >= 5 && min <= 10080)) return { err: "La durée d'un TWAP va de 5 minutes à 7 jours (10 080 minutes)." };
+  const gap = num(t.gap), act = t.type === "trail" && num(t.act) > 0 ? rp(num(t.act), m) : 0; if (t.type === "trail" && !(gap > 0 && gap < 100)) return { err: "Indique un écart en %, par exemple 1." };
+  const ref = refPx(m), sz = sizeOf(m, ref), floor = t.type === "twap" ? 100 : 10;
+  if (!(sz > 0) || sz * ref < floor * (ro ? 0 : 1)) return { err: `La taille minimale est de ${floor} $.` };
+  const orders = t.type === "scale" ? scaleOrders(m, sz) : null; if (orders?.some(o => !(o.s * o.p >= 10))) return { err: "Chaque ordre doit valoir au moins 10 $ : augmente la taille ou réduis le nombre d'ordres." };
+  const lev = levOf(m), useTp = t.tpsl && !m.spot && !ro && (t.type === "market" || t.type === "limit"), tp = useTp ? num(t.tp) : 0, sl = useTp ? num(t.sl) : 0;
   if (tp && (buy ? tp <= ref : tp >= ref)) return { err: `Le take profit doit être ${buy ? "au-dessus" : "en dessous"} du prix d'entrée.` };
   if (sl && (buy ? sl >= ref : sl <= ref)) return { err: `Le stop loss doit être ${buy ? "en dessous" : "au-dessus"} du prix d'entrée.` };
-  return { m, buy, lim, sz, ref, lev, cross: m.iso ? false : ticket.cross, ro: ticket.ro, tp, sl };
+  return { m, buy, type: t.type, sz, ref, px: px_, trig, orders, min, gap, act, rnd: t.rnd, tif: t.tif, lev, cross: m.iso ? false : t.cross, ro, tp, sl };
 }
 const stop = m => Object.assign(new Error(m), { sent: false });   // erreur avant l'envoi : rien n'est parti
 async function freshMid(m) { try { await refreshMids(dexOf(m.name), "now") } catch { throw stop("Hyperliquid ne répond pas : rien n'a été envoyé.") } if (!(m.mid > 0)) throw stop("Prix du marché indisponible : rien n'a été envoyé.") }
-const send = action => exchange(net(), key, action, cfg.testnet);
+const send = action => exchange(net(), key, action, cfg.testnet), slipPx = (m, buy) => rp(m.mid * (buy ? 1 + cfg.slip / 100 : 1 - cfg.slip / 100), m);
+const mk1 = (m, buy, p, s, ro, t) => ({ a: m.id, b: buy, p: wire(rp(p, m)), s: wire(s), r: ro, t });
+const lim1 = tif => ({ limit: { tif } }), trg1 = (m, tpx, tpsl, isMarket = true) => ({ trigger: { isMarket, triggerPx: wire(rp(tpx, m)), tpsl } });
+const trigMkt = (m, buy, s, ro, tpx, tpsl) => mk1(m, buy, tpx * (buy ? 1.1 : 0.9), s, ro, trg1(m, tpx, tpsl));   // au marché, au plus à 10 % du déclenchement
+async function setLev(m, lev, cross) {
+  const r = await send({ type: "updateLeverage", asset: m.id, isCross: cross, leverage: lev }); if (r.status === "ok" && aad?.coin === m.name) { aad.lev = lev; aad.cross = cross } return r;
+}
 async function sendOrder(o) {
-  const m = o.m, s = cfg.slip / 100;
-  if (!o.ro && !(aad && aad.coin === m.name && aad.lev === o.lev && aad.cross === o.cross)) {
-    let r; try { r = await send({ type: "updateLeverage", asset: m.id, isCross: o.cross, leverage: o.lev }) } catch { throw stop("Hyperliquid ne répond pas : l'ordre n'a pas été envoyé.") }
+  const m = o.m;
+  if (!o.ro && !m.spot && !(aad && aad.coin === m.name && aad.lev === o.lev && aad.cross === o.cross)) {
+    let r; try { r = await setLev(m, o.lev, o.cross) } catch { throw stop("Hyperliquid ne répond pas : l'ordre n'a pas été envoyé.") }
     if (r.status !== "ok") throw stop("Levier refusé, ordre non envoyé : " + (typeof r.response === "string" ? r.response : JSON.stringify(r.response)));
   }
-  let p = o.ref; if (!o.lim) { await freshMid(m); p = m.mid * (o.buy ? 1 + s : 1 - s) }
-  const one = (buy, px, ro, t) => ({ a: m.id, b: buy, p: wire(roundPx(px, m.d)), s: wire(o.sz), r: ro, t });
-  const trig = (tpx, tpsl) => one(!o.buy, tpx * (o.buy ? 0.9 : 1.1), true, { trigger: { isMarket: true, triggerPx: wire(roundPx(tpx, m.d)), tpsl } });
-  const orders = [one(o.buy, p, o.ro, { limit: { tif: o.lim ? "Gtc" : "Ioc" } })];
-  if (o.tp) orders.push(trig(o.tp, "tp")); if (o.sl) orders.push(trig(o.sl, "sl"));
+  if (o.type === "twap") return send({ type: "twapOrder", twap: { a: m.id, b: o.buy, s: wire(o.sz), r: o.ro, m: o.min, t: o.rnd } });
+  if (o.type === "trail") return send({ type: "trailingStop", asset: m.id, isBuy: o.buy, sz: wire(o.sz), reduceOnly: o.ro, retracement: { pct: wire(o.gap) + "%" }, activationPx: o.act ? wire(o.act) : null });
+  if (o.type === "scale") return send({ type: "order", orders: o.orders.map(x => mk1(m, o.buy, x.p, x.s, o.ro, lim1("Gtc"))), grouping: "na" });
+  if (o.trig) { const k = o.type[0] === "s" ? "sl" : "tp"; return send({ type: "order", orders: [o.px ? mk1(m, o.buy, o.px, o.sz, o.ro, trg1(m, o.trig, k, false)) : trigMkt(m, o.buy, o.sz, o.ro, o.trig, k)], grouping: "na" }) }
+  if (o.type === "market") await freshMid(m);
+  const orders = [o.type === "market" ? mk1(m, o.buy, slipPx(m, o.buy), o.sz, o.ro, lim1("Ioc")) : mk1(m, o.buy, o.px, o.sz, o.ro, lim1(o.tif))];
+  if (o.tp) orders.push(trigMkt(m, !o.buy, o.sz, true, o.tp, "tp")); if (o.sl) orders.push(trigMkt(m, !o.buy, o.sz, true, o.sl, "sl"));
   return send({ type: "order", orders, grouping: orders.length > 1 ? "normalTpsl" : "na" });
 }
 function explain(r) {
   if (r?.status !== "ok") return { ok: false, text: "Refusé par Hyperliquid : " + (typeof r?.response === "string" ? r.response : JSON.stringify(r?.response)) };
-  const st = r.response?.data?.statuses || [], t = st.map(s => s?.filled ? `Exécuté : ${s.filled.totalSz} à ${px(+s.filled.avgPx)} en moyenne` : s?.resting ? "Ordre placé dans le carnet" : s?.error ? "Refusé : " + s.error
-    : s === "waitingForFill" ? "TP/SL posé, actif dès l'exécution" : s === "waitingForTrigger" ? "TP/SL en attente de déclenchement" : s === "success" ? "Annulé" : typeof s === "string" ? s : JSON.stringify(s));
-  return { ok: !st.some(s => s?.error), text: [...new Set(t)].join(". ") || "Fait." };
+  const d = r.response?.data, st = d?.statuses || (d?.status ? [d.status] : d?.oid ? ["waitingForTrigger"] : []), t = st.map(s => s?.filled ? `Exécuté : ${nfs(+s.filled.totalSz)} à ${pn(+s.filled.avgPx)} en moyenne` : s?.resting ? "Ordre placé dans le carnet" : s?.running ? "TWAP lancé" : s?.error ? "Refusé : " + s.error
+    : s === "waitingForFill" ? "TP/SL posé, actif dès l'exécution" : s === "waitingForTrigger" ? "En attente de déclenchement" : s === "success" ? "Annulé" : typeof s === "string" ? s : JSON.stringify(s));
+  const bad = st.filter(s => s?.error).length;
+  if (st.length > 3 && !bad) return { ok: true, text: st.every(s => s?.filled) ? `${st.length} ordres exécutés.` : st.every(s => s === "success") ? `${st.length} ordres annulés.` : `${st.length} ordres placés.` };
+  return { ok: !bad, text: [...new Set(t)].join(". ") + (bad && bad < st.length ? `. ${st.length - bad} sur ${st.length} acceptés.` : "") || "Fait." };
+}
+function liqEst(m, dir, sz, ref, lev, cross) {   // formule publiée par Hyperliquid, premier palier de marge ; null si elle ne peut pas être estimée
+  const mm = 1 / (2 * m.max), p = posOf(m.name); if (!(sz > 0) || m.spot || (p && (p.iso || !cross))) return null;
+  const S0 = p?.sz || 0, S = S0 + dir * sz, d = Math.sign(S), n = Math.abs(S) * ref; if (n < 1) return 0;
+  const s = me.sum[dexOf(m.name)], free = !cross ? n / lev : me.aam ? me.aam.get(m.col) ?? 0 : standard() && s ? s.cv - s.mm : null; if (free === null) return null;
+  return Math.max(0, ref - d * (free - (cross ? n - Math.abs(S0) * ref : n) * mm) / Math.abs(S) / (1 - mm * d));
 }
 
 // ---------- formats ----------
 const esc = s => String(s).replace(/[&<>"']/g, c => "&#" + c.charCodeAt(0) + ";");
 const nf = (x, d) => x.toLocaleString("fr-FR", { minimumFractionDigits: d, maximumFractionDigits: d });
+const nfq = x => x.toLocaleString("fr-FR", { maximumFractionDigits: Math.abs(x) >= 1000 ? 2 : 6 });
 const nfs = x => x.toLocaleString("fr-FR", { maximumFractionDigits: 6 });
-const usd = x => { const a = Math.abs(x), s = x < 0 ? "−" : ""; return s + (a >= 999500 ? nf(a / 1e6, a < 99.95e6 ? 1 : 0) + " M$" : a >= 1e3 ? nf(a / 1e3, 0) + " k$" : nf(a, 0) + " $") };
-const money = x => (x < 0 ? "−" : "") + nf(Math.abs(x), Math.abs(x) < 1e4 ? 2 : 0) + " $";
+const usd = x => { const a = Math.abs(x), s = x < 0 ? "−" : ""; return s + (a >= 999.5e6 ? nf(a / 1e9, 2) + " Md$" : a >= 999500 ? nf(a / 1e6, a < 99.95e6 ? 1 : 0) + " M$" : a >= 1e3 ? nf(a / 1e3, 0) + " k$" : nf(a, 0) + " $") };
+const money = x => (x < 0 ? "−" : "") + nf(Math.abs(x), Math.abs(x) < 1e5 ? 2 : 0) + " $";
 const sgn = x => (x > 0 ? "+" : "") + usd(x), sgm = x => (x > 0 ? "+" : "") + money(x), cls = x => x < 0 ? "short" : "long";
-const px = x => x == null ? "aucune" : x.toLocaleString("fr-FR", { maximumSignificantDigits: Math.abs(x) >= 1e4 ? 7 : 5 }) + " $";
+const pn = x => x == null ? "–" : x.toLocaleString("fr-FR", { maximumSignificantDigits: Math.abs(x) >= 1e4 ? 7 : 5 }), px = x => x == null ? "aucune" : pn(x) + " $";
+const decOf = (m, p = m.mid) => Math.max(0, Math.min(pxDec(m.d, m.spot), 4 - Math.floor(Math.log10(p || 1)))), pf = (x, m) => m && x ? nf(x, decOf(m)) : pn(x);
+const pct = (x, d = 2) => (x > 0 ? "+" : x < 0 ? "−" : "") + nf(Math.abs(x), d) + " %";
+const raw = x => String(x).includes("e") ? x.toFixed(8).replace(/0+$/, "") : String(x);   // pour remplir un champ
 const hm = t => new Date(t).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
 const hms = t => new Date(t).toLocaleTimeString("fr-FR");
 const dhm = t => new Date(t).toLocaleString("fr-FR", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 const side = d => d > 0 ? "long" : "short";
 const short = a => a.slice(0, 6) + "…" + a.slice(-4);
 const name = t => names[t.id] || (t.id.startsWith("#") ? "Trader " + t.id : t.mine ? short(t.accts[0]) : t.id);
-const coin = c => c.includes(":") ? c.split(":")[1] : c;
+const coin = c => c.includes(":") ? c.split(":")[1] : dexOf(c) === "spot" ? market(c)?.label || c : c;
+const pair = m => coin(m.name) + (m.spot ? "/" : "-") + quote(m), tagOf = m => m.spot ? "Spot" : m.max + "x";
 const plur = (n, w) => n + " " + w + (n > 1 ? "s" : "");
 
 function book(t) {
@@ -325,67 +477,171 @@ function book(t) {
 }
 
 // ---------- écrans ----------
-const $ = i => document.getElementById(i), seg = (id, cur, o) => `<div class="seg" id="${id}">${o.map(([v, l]) => `<button type="button" data-v="${v}" aria-pressed="${v === cur}">${l}</button>`).join("")}</div>`;
-const route = () => location.hash.slice(1) || "compte";
+const $ = i => document.getElementById(i), seg = (id, cur, o, c = "") => `<div class="seg ${c}" id="${id}">${o.map(([v, l]) => `<button type="button" data-v="${v}" aria-pressed="${v === cur}">${l}</button>`).join("")}</div>`;
+const tabs = (id, cur, o) => `<div class="tabs" id="${id}">${o.map(([v, l]) => `<button type="button" data-v="${v}" aria-pressed="${v === cur}">${l}</button>`).join("")}</div>`;
+const route = () => location.hash.slice(1) || "ordre", ownRoutes = ["compte", "ordre", "choix", "reglages"];
+const kv = l => l.filter(Boolean).map(([a, b, c = ""]) => `<div class="kv"><span>${a}</span><b class="${c}">${b}</b></div>`).join("");
+const DIR = { "Open Long": "Ouvre long", "Open Short": "Ouvre short", "Close Long": "Clôture long", "Close Short": "Clôture short", "Long > Short": "Retourne en short", "Short > Long": "Retourne en long", Buy: "Achat", Sell: "Vente" };
 const posCard = (p, more = "", acct = "") => `<div class="row"><div class="l1"><b>${esc(coin(p.c))} <span class="${cls(p.sz)}">${side(p.sz)}</span> ${esc(p.lev ?? "?")}x</b><span>${usd(p.v)}</span></div>
   <dl><div><dt>Entrée</dt><dd>${px(p.e)}</dd></div><div><dt>Prix actuel</dt><dd>${px(p.v / Math.abs(p.sz))}</dd></div><div><dt>PnL latent</dt><dd class="${cls(p.u)}">${sgn(p.u)}</dd></div><div><dt>Liquidation</dt><dd>${px(p.liq)}</dd></div>${acct}</dl>${more}</div>`;
 
-const DIR = { "Open Long": "Ouvre long", "Open Short": "Ouvre short", "Close Long": "Clôture long", "Close Short": "Clôture short", "Long > Short": "Retourne en short", "Short > Long": "Retourne en long" };
+// --- écran Trade ---
+let ptab = "chart", atab = "pos";
+const ICO = { down: '<svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>', star: '<svg viewBox="0 0 24 24"><path d="M12 3.6l2.6 5.3 5.8.8-4.2 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.2-4.1 5.8-.8z"/></svg>', gear: '<svg viewBox="0 0 24 24"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.6"/><circle cx="8" cy="17" r="2.6"/></svg>', big: '<svg viewBox="0 0 24 24"><path d="M12 4v16M8 8l4-4 4 4M8 16l4 4 4-4"/></svg>' };
+const vTrade = () => `<div id="thead"></div><div id="ppanel"></div><div class="tgrid"><div id="tform"></div><div id="tbook"></div></div><div id="acct"></div>`;
+function paintTrade(all) {
+  const f = $("tform"), typing = f.contains(document.activeElement) && document.activeElement.tagName === "INPUT";
+  paintHeadBox(); paintPanel(); if (all || !typing) f.innerHTML = vForm(); paintBook(); paintTape(); paintAcct(); calc();
+}
+function paintHeadBox() {
+  const m = market(ticket.coin), e = $("thead"); if (!e) return;
+  if (!m) { e.innerHTML = `<div class="th"><button class="pair" id="pick"><b>${esc(coin(ticket.coin))}</b>${ICO.down}</button></div><p class="empty">${mkErr ? "" : "Lecture du marché…"}</p>`; return }
+  e.innerHTML = `<div class="th"><button class="pair" id="pick" aria-label="Changer de marché, actuel ${esc(pair(m))}"><b>${esc(pair(m))}</b><i class="lv">${tagOf(m)}</i>${dexOf(m.name) && !m.spot ? `<i class="lv dx">${esc(dexOf(m.name))}</i>` : ""}${ICO.down}</button>
+  <div class="hp"><b id="mid"></b><span id="chg"></span></div><button class="ib ${favs.includes(m.name) ? "on" : ""}" id="fav" aria-label="Favori" aria-pressed="${favs.includes(m.name)}">${ICO.star}</button></div>
+  <div class="stats" id="stats">${(m.spot ? [["mark", "Prix"], ["vol", "Volume 24 h"], ["net", "Flux"]] : [["mark", "Mark"], ["oracle", "Oracle"], ["vol", "Volume 24 h"], ["oi", "Open interest"], ["fund", "Funding / prochain"], ["net", "Flux"]]).map(([k, l]) => `<div><span>${l}</span><b id="st-${k}"></b></div>`).join("")}</div>`;
+  paintHead();
+}
+function paintHead() {
+  const m = market(ticket.coin); if (!m || !$("mid")) return;
+  const c = m.prev ? (m.mid / m.prev - 1) * 100 : 0, set = (i, t, k) => { const e = $(i); if (e) { if (e.textContent !== t) e.textContent = t; if (k !== undefined) e.className = k } }, s = 3600 - Math.floor(Date.now() / 1000) % 3600;
+  set("mid", pf(m.mid, m), cls(c)); set("chg", pct(c), cls(c)); set("st-mark", pf(m.mark, m)); set("st-oracle", pf(m.oracle, m)); set("st-vol", usd(m.vol)); set("st-oi", usd(m.oi * m.mark));
+  set("st-fund", pct(m.fund * 100, 4) + "  " + String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0"), cls(m.fund)); set("st-net", live.ok() ? "en direct" : "reconnexion…", live.ok() ? "long" : "short");
+  calc();
+}
+function paintPanel() {
+  const e = $("ppanel"), key_ = ptab + iv + ema + tall; if (!e || !market(ticket.coin)) return; if (e.dataset.k === key_) { if (ptab === "chart") { mountChart(); marks() } return } e.dataset.k = key_;
+  e.innerHTML = tabs("ptab", ptab, [["chart", "Graphique"], ["book", "Carnet"], ["tape", "Trades"]]) + (ptab === "chart"
+    ? `<div class="tabs iv" id="iv">${Object.keys(IV).map(k => `<button type="button" data-v="${k}" aria-pressed="${k === iv}">${IVN[k] || k.replace("m", " min")}</button>`).join("")}</div><div class="ctools"><span id="ohlc"></span><button id="emab" aria-pressed="${ema}">EMA</button><button id="tallb" aria-label="${tall ? "Réduire" : "Agrandir"} le graphique">${ICO.big}</button></div><div id="chart" class="${tall ? "tall" : ""}"><p id="cnote"></p></div>`
+    : ptab === "book" ? `<div class="bk deep" id="deep"></div>` : `<div class="bk" id="tape"></div>`);
+  if (ptab === "chart") { drawChart(false); const a = e.querySelector("#iv [aria-pressed=true]"); if (a) a.parentElement.scrollLeft = a.offsetLeft - 120 } else { paintBook(); paintTape() }
+}
+function drawBook(el, n, deep) {
+  const m = market(ticket.coin); if (!el || !m) return; const G = groups(m), g = G[grp] || G[0], d = Math.max(0, Math.min(pxDec(m.d, m.spot), -Math.floor(Math.log10(g.t) + 1e-9))), usdU = ticket.unit !== "coin";
+  if (el.dataset.k !== n + "|" + m.name + usdU + grp) {
+    el.dataset.k = n + "|" + m.name + usdU + grp; const row = s => `<div class="br ${s}"><i></i><span></span><span></span>${deep ? "<span></span>" : ""}</div>`;
+    el.innerHTML = `<div class="bh"><span>Prix</span><span>Taille</span>${deep ? "<span>Total</span>" : ""}</div>${row("a").repeat(n)}<div class="bs"><b></b><span></span></div>${row("b").repeat(n)}<div class="bf"><button class="grpb">${nfs(g.t)}${ICO.down}</button><button class="unitb">${esc(usdU ? quote(m) : coin(m.name))}</button></div>`;
+  }
+  const ok = book2.coin === m.name, A = ok ? book2.a.slice(0, n) : [], B = ok ? book2.b.slice(0, n) : [], cum = l => { let s = 0; return l.map(x => s += x[1]) }, ca = cum(A), cb = cum(B), mx = Math.max(ca.at(-1) || 0, cb.at(-1) || 0) || 1;
+  const f = (s, p) => usdU ? (s * p >= 1e6 ? nf(s * p / 1e6, 2) + " M" : nf(s * p, 0)) : s >= 1e4 ? nf(s, 0) : nf(s, Math.min(m.d, s >= 100 ? 2 : 5)), rs = el.querySelectorAll(".br");
+  const put = (r, x, c) => { const k = r.children; k[0].style.width = x ? 100 * c / mx + "%" : 0; k[1].textContent = x ? nf(x[0], d) : ""; k[2].textContent = x ? f(x[1], x[0]) : ""; if (k[3]) k[3].textContent = x ? f(c, x[0]) : ""; r.dataset.px = x ? x[0] : "" };
+  for (let i = 0; i < n; i++) { put(rs[n - 1 - i], A[i], ca[i]); put(rs[n + i], B[i], cb[i]) }
+  const s = el.querySelector(".bs").children, up = m.mid >= (el._m || 0); el._m = m.mid; s[0].textContent = pf(m.mid, m); s[0].className = up ? "long" : "short"; s[1].textContent = A[0] && B[0] ? "écart " + nf((A[0][0] - B[0][0]) / A[0][0] * 100, 3) + " %" : ok ? "" : "lecture…";
+}
+function paintBook() {
+  if (route() !== "ordre") return; const f = $("tform"), e = $("tbook"); if (!f || !e || !market(ticket.coin)) return;
+  const b = e.firstElementChild || e.appendChild(Object.assign(document.createElement("div"), { className: "bk" })), h = f.offsetHeight; drawBook(b, Math.max(6, Math.min(15, Math.floor((h - 118) / 44))), false); drawBook($("deep"), 11, true);
+}
+function paintTape() { const e = $("tape"), m = market(ticket.coin); if (e && m) e.innerHTML = `<div class="bh"><span>Prix</span><span>Taille</span><span>Heure</span></div>` + (tape.l.slice(0, 22).map(x => `<div class="br3"><span class="${x.b ? "long" : "short"}">${pf(x.p, m)}</span><span>${nf(x.s, Math.min(m.d, 5))}</span><span class="mut">${hms(x.t)}</span></div>`).join("") || `<p class="empty">Lecture des trades…</p>`) }
+
+const fld = (id, label, v, ph = "", end = "") => `<div class="f"><label for="${id}">${label}</label><input id="${id}" inputmode="decimal" value="${esc(v)}" placeholder="${esc(ph)}" autocomplete="off">${end}</div>`;
+const chk = (id, label, on) => `<label class="chk"><input type="checkbox" id="${id}"${on ? " checked" : ""}>${label}</label>`;
+function vForm() {
+  const m = market(ticket.coin), t = ticket; if (!m) return ""; const pro = !["market", "limit"].includes(t.type), buy = t.side > 0, midb = '<button class="mb" data-fill="mid">Mid</button>';
+  return `${m.spot ? "" : `<div class="two"><button class="chip" id="levb">${m.iso || !t.cross ? "Isolée" : "Croisée"}</button><button class="chip" id="levb2">${levOf(m)}x</button></div>`}
+  <div class="tabs ot" id="otype"><button data-v="market" aria-pressed="${t.type === "market"}">Marché</button><button data-v="limit" aria-pressed="${t.type === "limit"}">Limite</button><button id="pro" aria-pressed="${pro}">${pro ? TYPES[t.type] : "Pro"}${ICO.down}</button></div>
+  ${seg("side", String(t.side), m.spot ? [["1", "Acheter"], ["-1", "Vendre"]] : [["1", "Long"], ["-1", "Short"]], "bs2")}
+  ${kv([["Disponible", '<i id="avail">–</i>'], m.spot ? null : ["Position", '<i id="mypos">–</i>']])}
+  ${t.src ? `<p class="note">${esc(t.src)}</p>` : ""}
+  ${needTrig() ? fld("trig", "Déclench.", t.trig, "Prix mark") : ""}${needPx() ? fld("lpx", "Prix", t.px, raw(rp(m.mid, m)), midb) : ""}
+  ${t.type === "scale" ? fld("s0", "Début", t.s0, "Prix") + fld("s1", "Fin", t.s1, "Prix") + `<div class="two">${fld("scn", "Ordres", t.n)}${fld("skew", "Rapport", t.skew)}</div>` : ""}
+  ${t.type === "trail" ? fld("gap", "Écart", t.gap, "1", '<span class="un">%</span>') + fld("actp", "Activation", t.act, "facultatif") : ""}
+  ${fld("size", "Taille", t.size, "0", `<button class="mb" id="unit">${esc(t.unit === "coin" ? coin(m.name) : quote(m))}</button>`)}
+  <div class="sl"><input type="range" id="pct" min="0" max="100" step="1" value="${t.pct}" aria-label="Part du disponible"><b id="pctv">${t.pct} %</b></div>
+  ${t.type === "twap" ? fld("tmin", "Durée", t.min, "", '<span class="un">min</span>') + chk("rnd", "Taille aléatoire", t.rnd) : ""}
+  ${m.spot ? "" : chk("ro", "Réduction seule", t.ro)}
+  ${!m.spot && !pro && !t.ro ? chk("tpslb", "TP / SL", t.tpsl) + (t.tpsl ? fld("tp", "TP", t.tp, "Prix", '<span class="un long" id="tpp"></span>') + fld("sl", "SL", t.sl, "Prix", '<span class="un short" id="slp"></span>') : "") : ""}
+  ${t.type === "limit" ? `<div class="f"><label for="tif">Durée</label><select id="tif">${[["Gtc", "GTC"], ["Ioc", "IOC"], ["Alo", "Post only"]].map(([v, l]) => `<option value="${v}"${v === t.tif ? " selected" : ""}>${l}</option>`).join("")}</select></div>` : ""}
+  <p class="short er" id="oerr" role="alert" hidden></p>
+  ${key ? `<button class="act ${buy ? "long" : "short"}" id="review">${m.spot ? (buy ? "Acheter " : "Vendre ") + esc(coin(m.name)) : buy ? "Acheter / Long" : "Vendre / Short"}</button>` : `<a class="act" href="#reglages">${cfg.addr ? "Ajouter ma clé API" : "Connecter mon compte"}</a>`}
+  <div class="inf">${kv([m.spot ? null : ["Liquidation", '<i id="c-liq">–</i>'], ["Valeur", '<i id="c-val">–</i>'], m.spot ? null : ["Marge", '<i id="c-mar">–</i>'], t.type === "market" ? ["Glissement max.", slipTxt()] : null, me.fees && !dexOf(m.name) ? ["Frais", nf(me.fees.t * 100, 3) + " / " + nf(me.fees.m * 100, 3) + " %"] : null])}</div>`;
+}
+function calc() {   // chiffres du ticket, sans toucher aux champs
+  const m = market(ticket.coin); if (!m || route() !== "ordre" || !$("c-val")) return; const t = ticket, ref = refPx(m), sz = sizeOf(m, ref), n = sz * ref, lev = levOf(m), set = (i, x) => { const e = $(i); if (e && e.textContent !== x) e.textContent = x };
+  const p = posOf(m.name), av = m.spot ? (t.side > 0 ? nf(bal(m.quote), 2) + " " + m.quote : nfs(bal(m.base)) + " " + m.base) : aad?.coin === m.name ? nf(aad.avail[t.side > 0 ? 0 : 1], 2) : "–";
+  set("avail", cfg.addr ? av : "–"); set("mypos", p ? nfs(p.sz) : "0"); if (p && $("mypos")) $("mypos").className = cls(p.sz);
+  set("c-val", n ? money(n) : "–"); set("c-mar", n && !t.ro ? money(n / lev) : "–");
+  const q = n && cfg.addr && me.t ? liqEst(m, t.side, sz, ref, lev, m.iso ? false : t.cross) : null; set("c-liq", q === null ? "–" : q === 0 ? "aucune" : "≈ " + pf(rp(q, m), m));
+  const g = x => x ? pct((x / ref - 1) * t.side * lev * 100, 0) : ""; set("tpp", g(num(t.tp))); set("slp", g(num(t.sl)));
+}
+function fromPct() {
+  const m = market(ticket.coin), ref = refPx(m), x = maxNtl(m, ref) * ticket.pct / 100, v = ticket.unit === "coin" ? roundSz(x / ref, m.d) : Math.floor(x * 100) / 100;
+  ticket.size = v > 0 ? raw(v) : ""; $("size").value = ticket.size; $("pctv").textContent = ticket.pct + " %"; calc();
+}
+function toPct() { const m = market(ticket.coin), ref = refPx(m), M = maxNtl(m, ref); ticket.pct = M > 0 ? Math.min(100, Math.round(num(ticket.size) * (ticket.unit === "coin" ? ref : 1) / M * 100)) : 0; if ($("pct")) { $("pct").value = ticket.pct; $("pctv").textContent = ticket.pct + " %" } }
+
+// --- positions, ordres et historiques, sous le ticket et dans Compte ---
+const tpslOf = p => { const l = me.orders.filter(o => o.coin === p.c && o.isTrigger && (o.reduceOnly || o.isPositionTpsl) && (o.side === "A") === p.sz > 0); return { tp: l.filter(o => /^Take/.test(o.orderType)), sl: l.filter(o => /^Stop/.test(o.orderType)) } };
+const liveU = p => { const m = p.c === ticket.coin && live.ok() && market(p.c); return m?.mark ? { u: p.sz * (m.mark - p.e), k: m.mark, v: Math.abs(p.sz) * m.mark } : { u: p.u, k: p.v / Math.abs(p.sz), v: p.v } };
+function vPos(p) {
+  const { u, k, v } = liveU(p), m = market(p.c), c = esc(p.c), { tp, sl } = tpslOf(p), f = o => o.length ? pf(+o[0].triggerPx, m) : "–";
+  return `<div class="pc ${cls(p.sz)}b"><div class="l1"><button class="pn" data-trade="${c}"><b>${esc(coin(p.c))}</b> <span class="${cls(p.sz)}">${side(p.sz)} ${esc(p.lev ?? "?")}x</span>${dexOf(p.c) ? ` <i class="lv dx">${esc(dexOf(p.c))}</i>` : ""}</button><span class="${cls(u)}"><b>${sgm(u)}</b> <small>${pct(p.mu ? u / (p.e * Math.abs(p.sz) / p.lev) * 100 : 0, 1)}</small></span></div>
+  <dl><div><dt>Taille</dt><dd>${nfs(Math.abs(p.sz))}</dd></div><div><dt>Valeur</dt><dd>${money(v)}</dd></div><div><dt>Marge${p.iso ? " isolée" : ""}</dt><dd>${money(p.mu)}${p.iso && key ? ` <button class="tx" data-margin="${c}">modifier</button>` : ""}</dd></div>
+  <div><dt>Entrée</dt><dd>${pf(p.e, m)}</dd></div><div><dt>Mark</dt><dd>${pf(k, m)}</dd></div><div><dt>Liquidation</dt><dd class="warn">${p.liq ? pf(p.liq, m) : "–"}</dd></div>
+  <div><dt>TP / SL</dt><dd>${f(tp)} / ${f(sl)}</dd></div><div><dt>Funding</dt><dd class="${cls(p.fund)}">${sgm(p.fund)}</dd></div></dl>
+  ${key ? `<div class="pb"><button data-tpsl="${c}">TP/SL</button><button data-close="${c}" data-k="limit">Limite</button><button data-close="${c}" data-k="market">Marché</button><button data-rev="${c}">Inverser</button></div>` : ""}</div>`;
+}
+const OT = { Limit: "Limite", Market: "Marché", "Stop Market": "Stop marché", "Stop Limit": "Stop limite", "Take Profit Market": "Take marché", "Take Profit Limit": "Take limite", "Trailing Stop Market": "Stop suiveur" }, OS = { open: "Ouvert", filled: "Exécuté", canceled: "Annulé", triggered: "Déclenché", rejected: "Refusé", marginCanceled: "Annulé (marge)", reduceOnlyCanceled: "Annulé (réduction seule)", siblingFilledCanceled: "Annulé (TP/SL lié)", selfTradeCanceled: "Annulé" };
+const line = (a, b, c, d) => `<div class="hr"><div><b>${a}</b><span>${b}</span></div><div><span class="${c}</span><span class="mut">${d}</span></div></div>`;
+function vAcct() {
+  if (!cfg.addr) return `<p class="empty">Ajoute l'adresse de ton compte pour voir tes positions, tes ordres et tes soldes.</p><a class="ghost" href="#reglages">Connecter mon compte</a>`;
+  if (!me.t) return `<p class="empty">Lecture de ton compte…</p>`; const none = t => `<p class="empty">${t}</p>`, ps = myPos();
+  if (atab === "pos") return (key && ps.length > 1 ? `<button class="tx r" id="closeall">Tout clôturer</button>` : "") + (ps.map(vPos).join("") || none("Aucune position ouverte."));
+  if (atab === "ord") return (key && me.orders.length > 1 ? `<button class="tx r" id="cancelall">Tout annuler</button>` : "") + (me.orders.map(o => { const m = market(o.coin), b = o.side === "B", all = o.isPositionTpsl && !+o.sz;
+    return `<div class="pc ${b ? "long" : "short"}b"><div class="l1"><button class="pn" data-trade="${esc(o.coin)}"><b>${esc(coin(o.coin))}</b> <span class="${b ? "long" : "short"}">${b ? "achat" : "vente"}</span></button><span>${esc(OT[o.orderType] || o.orderType || "Limite")}${o.reduceOnly ? " · réduction" : ""}</span></div>
+    <dl><div><dt>Taille</dt><dd>${all ? "position entière" : nfs(+o.sz) + (+o.origSz > +o.sz ? " / " + nfs(+o.origSz) : "")}</dd></div><div><dt>${o.isTrigger ? "Déclenchement" : "Prix"}</dt><dd>${/^Trail/.test(o.orderType) ? "suit le prix" : pf(+(o.isTrigger ? o.triggerPx : o.limitPx), m)}</dd></div><div><dt>Placé</dt><dd>${dhm(o.timestamp)}</dd></div></dl>
+    ${key ? `<div class="pb">${/^Trail/.test(o.orderType) ? "" : `<button data-edit="${esc(o.oid)}">Modifier</button>`}<button data-cancel="${esc(o.oid)}" data-c="${esc(o.coin)}">Annuler</button></div>` : ""}</div>` }).join("") || none("Aucun ordre en attente."));
+  if (atab === "bal") { const s = me.aam && !standard() ? [] : Object.entries(me.sum).filter(([, x]) => x.v || x.m); return s.map(([d, x]) => line(`Perps${d ? " " + esc(d) : ""}`, "valeur du compte", `">${money(x.v)}`, `retirable ${money(x.w)}`)).join("") + me.bal.filter(b => +b.total > 0).map(b => line(esc(b.coin), "au comptant", `">${nfq(+b.total)}`, `disponible ${nfq(Math.max(0, +b.total - +b.hold))}`)).join("") || none("Aucun solde.") }
+  if (atab === "twap") return Object.values(me.twaps).flat().map(([id, t]) => { const x = +t.executedSz / +t.sz * 100 || 0; return `<div class="pc ${t.side === "B" ? "long" : "short"}b"><div class="l1"><b>${esc(coin(t.coin))} <span class="${t.side === "B" ? "long" : "short"}">${t.side === "B" ? "achat" : "vente"}</span></b><span>${nf(x, 0)} % exécuté</span></div><div class="bar"><i style="width:${Math.min(100, x)}%"></i></div><dl><div><dt>Taille</dt><dd>${nfs(+t.executedSz)} / ${nfs(+t.sz)}</dd></div><div><dt>Prix moyen</dt><dd>${+t.executedSz ? pn(+t.executedNtl / +t.executedSz) : "–"}</dd></div><div><dt>Durée</dt><dd>${t.minutes} min</dd></div></dl>${key ? `<div class="pb"><button data-twap="${esc(id)}" data-c="${esc(t.coin)}">Arrêter</button></div>` : ""}</div>` }).join("") || none("Aucun TWAP en cours.");
+  if (atab === "fills") return (me.fills || []).map(f => line(`${esc(coin(f.coin))} <i class="${f.side === "B" ? "long" : "short"}">${esc(DIR[f.dir] || f.dir)}</i>`, `${nfs(+f.sz)} à ${pn(+f.px)} · ${dhm(f.time)}`, `${Math.abs(+f.closedPnl) >= .01 ? cls(+f.closedPnl) + `">${sgm(+f.closedPnl)}` : `">${money(f.sz * f.px)}`}`, `frais ${nf(+f.fee || 0, 2)}`)).join("") || none("Aucune exécution récente.");
+  const x = me[atab]; if (!x) return none("Lecture…");
+  if (atab === "funding") return x.map(f => line(esc(coin(f.c)), `${dhm(f.t)} · taux ${pct(f.r * 100, 4)}`, `${cls(f.v)}">${sgm(f.v)}`, `${nfs(f.sz)}`)).join("") || none("Aucun paiement de funding sur 14 jours.");
+  return x.map(({ order: o, status: s, statusTimestamp: t }) => line(`${esc(coin(o.coin))} <i class="${o.side === "B" ? "long" : "short"}">${o.side === "B" ? "achat" : "vente"}</i>`, `${esc(OT[o.orderType] || o.orderType)} ${nfs(+o.origSz)} à ${pn(+(o.isTrigger ? o.triggerPx : o.limitPx))}`, `">${esc(OS[s] || s)}`, dhm(t))).join("") || none("Aucun ordre récent.");
+}
+function paintAcct() {
+  const e = $("acct"); if (!e) return; const n = (l, k) => l + (k ? ` <em>${k}</em>` : ""), T = [["pos", n("Positions", myPos().length)], ["ord", n("Ordres", me.orders.length)], ["bal", "Soldes"], ["twap", n("TWAP", Object.values(me.twaps).flat().length)], ["fills", "Exécutions"], ["funding", "Funding"], ["hist", "Historique"]];
+  const sx = $("atab")?.scrollLeft || 0; e.innerHTML = tabs("atab", atab, T) + `<div class="ab">${vAcct()}</div>`; $("atab").scrollLeft = sx; if (route() === "ordre") marks();
+}
+
+// --- écran Compte ---
+function spark(c, label) { const lo = Math.min(0, ...c), hi = Math.max(0, ...c), y = v => 104 - 98 * (v - lo) / (hi - lo || 1), e = c.at(-1); return `<svg class="sp" viewBox="0 0 320 110" preserveAspectRatio="none" role="img" aria-label="${label}"><line x1="0" x2="320" y1="${y(0)}" y2="${y(0)}" stroke="var(--line)" vector-effect="non-scaling-stroke"/><path d="M${c.map((v, i) => (i * 320 / (c.length - 1)).toFixed(1) + " " + y(v).toFixed(1)).join("L")}" fill="none" stroke="var(--${e < 0 ? "short" : "long"})" stroke-width="2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/></svg>` }
 function vAccount() {
-  const addrForm = (label, v = "") => `<form id="setaddr"><input id="myaddr" value="${esc(v)}" placeholder="Adresse 0x…" aria-label="Adresse de ton compte Hyperliquid" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off"><p class="short" id="addrerr" role="alert" hidden></p><button class="act">${label}</button></form>`;
-  const settings = `<h2>Réglages</h2><p class="mut">Glissement maximal des ordres au marché</p>${seg("slip", String(cfg.slip), [["0.5", "0,5 %"], ["1", "1 %"], ["2", "2 %"], ["5", "5 %"]])}
-  <p class="mut" style="margin-top:16px">Réseau des ordres et du compte. Le testnet utilise de l'argent fictif.</p>${seg("net", cfg.testnet ? "test" : "main", [["main", "Mainnet"], ["test", "Testnet"]])}`;
-  if (!cfg.addr) return `<h1>Ton compte Hyperliquid</h1><p>Entre l'adresse de ton compte pour voir ton solde, tes positions et tes ordres. C'est une adresse publique : elle ne donne aucun accès à tes fonds.</p>${addrForm("Afficher mon compte")}${settings}`;
-  const ps = myPos(), S = Object.values(me.sum), V = S.reduce((s, x) => s + x.v, 0), M = S.reduce((s, x) => s + x.m, 0), U = ps.reduce((s, p) => s + p.u, 0), ag = me.agents?.find(a => String(a.address).toLowerCase() === keyAddr);
-  return `<h1>${me.t ? money(V) + " sur ton compte perps" : "Lecture de ton compte…"}</h1><p class="mut">${short(cfg.addr)}${me.spot && me.spot.total >= 1 ? `, USDC au comptant : ${money(me.spot.total)}${me.spot.hold >= 1 ? ` dont ${money(me.spot.hold)} bloqués` : ""}` : ""}</p>
-  ${me.t ? `<div class="ends" style="margin-top:16px"><div class="${cls(U)}"><b>${sgm(U)}</b>PnL latent</div><div><b>${money(M)}</b>marge utilisée</div><div><b>${money(me.sum[""]?.w ?? 0)}</b>retirable</div></div>` : ""}
-  <h2>${ps.length ? plur(ps.length, "position") : "Positions"}</h2>${ps.map(p => posCard(p, `<button class="txt" data-trade="${esc(p.c)}">Nouvel ordre</button>${key ? `<button class="txt short" data-close="${esc(p.c)}">Clôturer</button>` : ""}`)).join("") || `<p class="mut">${me.t ? "Aucune position ouverte." : "Lecture…"}</p>`}
-  <h2>${me.orders.length ? plur(me.orders.length, "ordre") + " en attente" : "Ordres en attente"}</h2>${me.orders.map(o => `<div class="row"><div class="l1"><b>${esc(coin(o.coin))} <span class="${o.side === "B" ? "long" : "short"}">${o.side === "B" ? "achat" : "vente"}</span></b><span>${nfs(+o.sz)} ${esc(coin(o.coin))}</span></div>
-  <div class="l2"><span>${esc(o.orderType || "Limit")}${o.reduceOnly ? ", réduction seule" : ""}</span><span>${o.isTrigger ? "déclenchement " + px(+o.triggerPx) : px(+o.limitPx)}</span></div>${key ? `<button class="txt short" data-cancel="${esc(o.oid)}" data-c="${esc(o.coin)}">Annuler cet ordre</button>` : ""}</div>`).join("") || `<p class="mut">${me.t ? "Aucun ordre en attente." : "Lecture…"}</p>`}
-  <h2>Dernières exécutions</h2>${(me.fills || []).map(f => `<div class="row"><div class="l1"><b>${esc(DIR[f.dir] || f.dir)} ${esc(coin(f.coin))}</b><span>${usd(f.sz * f.px)}</span></div>
-  <div class="l2"><span>${dhm(f.time)}, à ${px(+f.px)}</span><span>${Math.abs(+f.closedPnl) >= 0.01 ? `<span class="${cls(+f.closedPnl)}">${sgm(+f.closedPnl)}</span>` : ""}</span></div></div>`).join("") || `<p class="mut">${me.fills ? "Aucune exécution récente." : "Lecture…"}</p>`}
+  if (!cfg.addr) return `<h1>Ton compte</h1><p class="mut">Entre l'adresse de ton compte Hyperliquid pour voir ton solde, tes positions et tes ordres.</p><a class="act" href="#reglages">Connecter mon compte</a>`;
+  const S = Object.values(me.sum), sum = k => S.reduce((s, x) => s + x[k], 0), U = myPos().reduce((s, p) => s + liveU(p).u, 0), M = sum("m"), n = sum("n"), T = me.total >= 0 ? me.total : sum("v") + bal("USDC"), P = me.port?.[period], c = P?.pnlHistory?.map(x => +x[1]) || [];
+  return `<div class="ah"><div><span class="mut">Valeur totale</span><h1 class="big">${me.t ? money(T) : "…"}</h1><span class="mut">${short(cfg.addr)}</span></div><a class="ib" href="#reglages" aria-label="Réglages">${ICO.gear}</a></div>
+  <div class="card"><div class="l1"><span class="mut">PnL</span><b class="${cls(c.at(-1) || 0)}">${c.length ? sgm(c.at(-1)) : "–"}</b></div>${c.length > 1 ? spark(c, "Évolution du PnL de ton compte") : ""}${seg("period", period, [["day", "24 h"], ["week", "7 j"], ["month", "30 j"], ["allTime", "Total"]])}</div>
+  <div class="card">${kv([["PnL latent", sgm(U), cls(U)], ["Marge utilisée", money(M)], ["Exposition", money(n)], ["Levier du compte", T > 0 ? nf(n / T, 2) + "x" : "–"], ["Marge de maintenance", money(sum("mm"))], ["Volume sur la période", P ? money(+P.vlm) : "–"], me.fees ? ["Frais taker / maker", nf(me.fees.t * 100, 4) + " / " + nf(me.fees.m * 100, 4) + " %"] : null])}</div>
+  <a class="ghost" href="https://app.hyperliquid.xyz/portfolio" target="_blank" rel="noopener">Déposer ou retirer sur le site Hyperliquid</a><p class="mut">Ta clé API ne peut pas déplacer de fonds, c'est voulu.</p>
+  <div id="acct"></div>`;
+}
+function vSettings() {
+  const ag = me.agents?.find(a => String(a.address).toLowerCase() === keyAddr);
+  return `<a class="txt" href="#compte">Retour au compte</a><h1>Réglages</h1>
+  <h2>Compte</h2><p class="mut">Adresse publique de ton compte Hyperliquid. Elle ne donne aucun accès à tes fonds.</p><form id="setaddr"><input id="myaddr" value="${esc(cfg.addr)}" placeholder="Adresse 0x…" aria-label="Adresse de ton compte Hyperliquid" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off"><p class="short" id="addrerr" role="alert" hidden></p><button class="act">${cfg.addr ? "Changer d'adresse" : "Afficher mon compte"}</button></form>
   <h2>Clé API pour passer des ordres</h2>${key ? `<p>Clé active : ${short(keyAddr)}${ag ? ` (${esc(ag.name || "sans nom")}), valable jusqu'au ${new Date(ag.validUntil).toLocaleDateString("fr-FR")}` : ""}. Elle est enregistrée sur ce téléphone uniquement.</p>
   ${me.agents && !ag ? `<p class="short">Cette clé n'apparaît pas parmi les clés API de ce compte : vérifie que tu as collé la bonne.</p>` : ""}<button class="txt short" id="delkey">Supprimer la clé de ce téléphone</button>`
   : `<p class="mut">Crée une clé sur app.hyperliquid.xyz/API, puis colle ici sa clé privée. Elle permet de passer des ordres mais pas de retirer des fonds. Elle reste sur ce téléphone et n'est envoyée nulle part. Ne colle jamais la clé de ton wallet principal.</p>
   <form id="setkey"><input id="apikey" type="password" placeholder="Clé privée de la clé API" aria-label="Clé privée de la clé API" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off"><p class="short" id="keyerr" role="alert" hidden></p><button class="act">Enregistrer la clé</button></form>`}
-  ${settings}<p class="mut" style="margin-top:16px">Adresse du compte</p>${addrForm("Changer d'adresse", cfg.addr)}`;
+  <h2>Glissement maximal des ordres au marché</h2>${seg("slip", String(cfg.slip), [["0.5", "0,5 %"], ["1", "1 %"], ["2", "2 %"], ["5", "5 %"]])}
+  <h2>Réseau</h2><p class="mut">Le testnet utilise de l'argent fictif.</p>${seg("net", cfg.testnet ? "test" : "main", [["main", "Mainnet"], ["test", "Testnet"]])}
+  <p class="mut" style="margin-top:28px">App personnelle non officielle, sans lien avec Hyperliquid. Graphiques : TradingView Lightweight Charts.</p>`;
 }
 
-function vOrder() {
-  const m = market(ticket.coin), c = esc(coin(ticket.coin)), dx = dexOf(ticket.coin);
-  const head = `<button class="mk" id="pick"><span><b>${c}</b>${dx ? ` <span class="mut">${esc(dx)}</span>` : ""}</span><span>Changer de marché</span></button>`;
-  if (!m) return head + `<p class="empty">${mkErr ? "" : "Lecture du marché…"}</p>`;
-  const ch = m.prev ? (m.mid / m.prev - 1) * 100 : 0, v = k => esc(ticket[k]);
-  return `${head}<h1 id="mid">${px(m.mid)}</h1><p class="mut"><span class="${cls(ch)}">${ch > 0 ? "+" : ""}${nf(ch, 2)} %</span> sur 24 h, levier maximal ${m.max}x</p>
-  ${seg("iv", iv, [["5m", "5 min"], ["15m", "15 min"], ["1h", "1 h"], ["4h", "4 h"], ["1d", "1 j"]])}<svg id="chart" role="img" aria-label="Graphique des prix"></svg>
-  ${ticket.src ? `<p class="note">${esc(ticket.src)}</p>` : ""}
-  ${seg("side", String(ticket.side), [["1", "Long (achat)"], ["-1", "Short (vente)"]])}${seg("otype", ticket.type, [["market", "Au marché"], ["limit", "Limite"]])}
-  <label>Taille de la position, en $<input id="usd" inputmode="decimal" value="${v("usd")}" placeholder="0" autocomplete="off"></label><p class="mut" id="est"></p>
-  ${ticket.type === "limit" ? `<label>Prix limite, en $<input id="lpx" inputmode="decimal" value="${v("px")}" placeholder="${esc(m.mid)}" autocomplete="off"></label>` : ""}
-  <label>Levier, de 1 à ${m.max}<input id="lev" inputmode="numeric" value="${v("lev")}" autocomplete="off"></label>
-  ${m.iso ? `<p class="mut">Marge isolée uniquement sur ce marché.</p>` : seg("marg", ticket.cross ? "cross" : "iso", [["cross", "Marge croisée"], ["iso", "Marge isolée"]])}
-  <div class="two"><label>Take profit, en $<input id="tp" inputmode="decimal" value="${v("tp")}" placeholder="facultatif" autocomplete="off"></label><label>Stop loss, en $<input id="sl" inputmode="decimal" value="${v("sl")}" placeholder="facultatif" autocomplete="off"></label></div>
-  <label class="chk"><input type="checkbox" id="ro"${ticket.ro ? " checked" : ""}>Réduction seule : l'ordre ne peut que réduire une position</label>
-  <p class="short" id="oerr" role="alert" hidden></p>
-  ${key ? `<button class="act" id="review">Vérifier l'ordre</button>` : `<a class="act" href="#compte">Ajouter ma clé API pour envoyer des ordres</a>`}`;
-}
-function live() {
-  const m = market(ticket.coin); if (!m || route() !== "ordre") return;
-  const e = $("mid"), est = $("est"); if (e) e.textContent = px(m.mid); if (!est) return;
-  const u = num(ticket.usd), ref = ticket.type === "limit" ? num(ticket.px) || m.mid : m.mid, sz = u && ref ? roundSz(u / ref, m.d) : 0, lev = Math.round(num(ticket.lev)) || 1;
-  const av = aad?.coin === m.name ? `Marge disponible : ${money(aad.avail[ticket.side > 0 ? 0 : 1])}` : "";
-  est.textContent = [sz ? `Environ ${nfs(sz)} ${coin(m.name)}, pour ${money(sz * ref / lev)} de marge` : "", av].filter(Boolean).join(". ");
-}
+// --- écran Marchés ---
+const CATS = [["fav", "Favoris"], ["tous", "Tous"], ["crypto", "Crypto"], ["stocks", "Actions"], ["indices", "Indices"], ["commodities", "Matières"], ["fx", "Devises"], ["spot", "Spot"]];
 const pickRows = () => {
-  const q = pickQ.trim().toUpperCase();
-  return Object.values(cur().mk).flatMap(x => x.list).filter(m => !m.off && (!q || m.name.toUpperCase().includes(q))).sort((a, b) => b.vol - a.vol).slice(0, 40).map(m => {
-    const ch = m.prev ? (m.mid / m.prev - 1) * 100 : 0;
-    return `<button class="row" data-coin="${esc(m.name)}"><div class="l1"><b>${esc(coin(m.name))}${dexOf(m.name) ? ` <span class="mut">${esc(dexOf(m.name))}</span>` : ""}</b><span>${px(m.mid)}</span></div><div class="l2"><span>Volume 24 h : ${usd(m.vol)}</span><span class="${cls(ch)}">${ch > 0 ? "+" : ""}${nf(ch, 2)} %</span></div></button>`;
-  }).join("") || `<p class="empty">${Object.keys(cur().mk).length ? "Aucun marché trouvé." : "Lecture des marchés…"}</p>`;
+  const q = pickQ.trim().toUpperCase(), all = Object.values(cur().mk).flatMap(x => x.list), cat = m => m.spot ? "spot" : dexOf(m.name) ? cats[m.name] || "autres" : "crypto", key_ = { vol: m => m.vol, chg: m => m.prev ? m.mid / m.prev : 0, fund: m => m.fund || 0, oi: m => (m.oi || 0) * m.mark }[pickSort];
+  return all.filter(m => !m.off && (q ? (m.name + " " + (m.label || "")).toUpperCase().includes(q) : pickCat === "fav" ? favs.includes(m.name) : pickCat === "tous" ? !m.spot : cat(m) === pickCat) && (m.vol > 0 || q)).sort((a, b) => key_(b) - key_(a)).slice(0, 80).map(m => {
+    const c = m.prev ? (m.mid / m.prev - 1) * 100 : 0;
+    return `<div class="mr"><button class="ib ${favs.includes(m.name) ? "on" : ""}" data-fav="${esc(m.name)}" aria-label="Favori ${esc(coin(m.name))}" aria-pressed="${favs.includes(m.name)}">${ICO.star}</button><button class="mm" data-coin="${esc(m.name)}"><span><b>${esc(coin(m.name))}</b> <i class="lv">${tagOf(m)}</i>${dexOf(m.name) && !m.spot ? `<i class="lv dx">${esc(dexOf(m.name))}</i>` : ""}<small>${usd(m.vol)}</small></span><span class="mf"><small>${m.spot ? "" : pct(m.fund * 100, 4)}</small><small>${m.spot ? "" : usd(m.oi * m.mark)}</small></span><span class="mp"><b>${pf(m.mid, m)}</b><small class="${cls(c)}">${pct(c)}</small></span></button></div>`;
+  }).join("") || `<p class="empty">${Object.keys(cur().mk).length ? pickCat === "fav" && !q ? "Touche l'étoile d'un marché pour le retrouver ici." : "Aucun marché trouvé." : "Lecture des marchés…"}</p>`;
 };
-const vPicker = () => `<a class="txt" href="#ordre">Retour à l'ordre</a><h1>Choisir un marché</h1><label>Recherche<input id="q" value="${esc(pickQ)}" placeholder="BTC, NVDA, GOLD…" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off"></label><div id="mklist">${pickRows()}</div>`;
+const vPicker = () => `<input id="q" type="search" value="${esc(pickQ)}" placeholder="Rechercher : BTC, NVDA, GOLD…" aria-label="Rechercher un marché" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off">${tabs("cat", pickCat, CATS)}
+  <div class="mh" id="msort">${[["vol", "Marché / Volume"], ["fund", "Funding"], ["oi", "OI"], ["chg", "Prix / 24 h"]].map(([v, l]) => `<button data-v="${v}" aria-pressed="${v === pickSort}">${l}</button>`).join("")}</div><div id="mklist">${pickRows()}</div>`;
+const paintPick = () => { if (route() === "choix" && $("mklist")) $("mklist").innerHTML = pickRows() };
 async function openPicker() {
-  const c = cur(); try { for (const d of await dexNames()) if (!c.mk[d]) loadMarkets(d).then(() => { if (route() === "choix" && $("mklist")) $("mklist").innerHTML = pickRows() }, () => { mkErr = "Certains marchés n'ont pas pu être lus. Touche Actualiser pour réessayer."; stamp() }) } catch { mkErr = "Hyperliquid ne répond pas. Touche Actualiser pour réessayer."; stamp() }
+  const c = cur();
+  if (Date.now() - store.get("catsT", 0) > DAY) post({ type: "perpCategories" }, 20, true).then(d => { cats = Object.fromEntries(d); store.set("cats", cats); store.set("catsT", Date.now()); paintPick() }, () => {});
+  try { for (const d of [...await dexNames(), "spot"]) if (!c.mk[d]) loadMarkets(d).then(paintPick, () => { mkErr = "Certains marchés n'ont pas pu être lus. Touche Actualiser pour réessayer."; stamp() }) } catch { mkErr = "Hyperliquid ne répond pas. Touche Actualiser pour réessayer."; stamp() }
 }
 
 const tv = v => seg("tv", v, [["traders", "Par trader"], ["marches", "Par marché"]]);
@@ -452,8 +708,7 @@ function vTrader(t) {
   const c = pnlCurve(t), P = port[t.id], ms = feed.filter(e => e.id === t.id).slice(0, 40);
   let chart = `<p class="mut">${P?.fail ? "Historique indisponible pour le moment." : P?.load ? "Lecture de l'historique…" : "Pas d'historique sur cette période."}</p>`;
   if (c) {
-    const lo = Math.min(0, ...c), hi = Math.max(0, ...c), y = v => 104 - 98 * (v - lo) / (hi - lo || 1), e = c.at(-1);
-    chart = `<div class="big ${cls(e)}">${sgn(e)}</div><svg viewBox="0 0 320 110" preserveAspectRatio="none" role="img" aria-label="Évolution du PnL"><line x1="0" x2="320" y1="${y(0)}" y2="${y(0)}" stroke="var(--line)" vector-effect="non-scaling-stroke"/><path d="M${c.map((v, i) => (i * 4) + " " + y(v).toFixed(1)).join("L")}" fill="none" stroke="var(--${e < 0 ? "short" : "long"})" stroke-width="2.5" stroke-linejoin="round" vector-effect="non-scaling-stroke"/></svg>`;
+    const e = c.at(-1); chart = `<div class="big ${cls(e)}">${sgn(e)}</div>${spark(c, "Évolution du PnL")}`;
   }
   return `<a class="txt" href="#traders">Retour aux traders</a><h1>${esc(name(t))}</h1><p class="mut">${short(t.accts[0])}${t.accts.length > 1 ? ` et ${plur(t.accts.length - 1, "compte")} lié${t.accts.length > 2 ? "s" : ""}` : ""}${t.mine ? "" : `, alerte ${t.id === "0x15a4" ? "à chaque mouvement" : "dès " + usd(t.min)}`}</p>
   ${ps.length ? `<div class="ends" style="margin-top:16px"><div class="short"><b>${usd(S)}</b>en short</div><div class="long"><b>${usd(L)}</b>en long</div><div class="${cls(u)}"><b>${sgn(u)}</b>latent</div></div>` : ""}
@@ -468,104 +723,188 @@ function vTrader(t) {
 let last = "", scroll = {};
 const curTrader = () => { const r = route(); return /^t-\d+$/.test(r) && traders[+r.slice(2)] };
 function render(nav) {
-  const r = route(), ae = document.activeElement;
-  if (nav !== true && ae?.tagName === "INPUT" && r === last) return stamp();   // ne coupe pas une saisie en cours
+  const r = route(), ae = document.activeElement, typing = ae?.tagName === "INPUT" && $("view").contains(ae) && ae.type !== "checkbox" && ae.type !== "range";
+  if (r === "ordre" && last === "ordre" && $("tform")) { paintTrade(nav === true); return stamp() }
+  if (nav !== true && typing && r === last) { if (r === "compte") paintAcct(); return stamp() }   // ne coupe pas une saisie en cours
   const t = curTrader(), v = $("view"), y = scrollY;
   if (r === "trades" && (!seen || feed.some(e => e.t > seen))) store.set("seen", seen = Date.now());
-  v.innerHTML = t ? vTrader(t) : r === "compte" ? vAccount() : r === "ordre" ? vOrder() : r === "choix" ? vPicker() : r === "trades" ? vTrades() : r === "marches" ? vMarkets() : vTraders();
-  if (r !== last) { scroll[last] = y; scrollTo(0, t || r === "choix" ? 0 : scroll[r] || 0); last = r } else scrollTo(0, y);
-  const tab = r === "compte" || r === "trades" ? r : r === "ordre" || r === "choix" ? "ordre" : "traders";
+  document.body.dataset.r = r;
+  v.innerHTML = t ? vTrader(t) : r === "compte" ? vAccount() : r === "reglages" ? vSettings() : r === "ordre" ? vTrade() : r === "choix" ? vPicker() : r === "trades" ? vTrades() : r === "marches" ? vMarkets() : vTraders();
+  if (r === "ordre") paintTrade(true); else if (r === "compte") paintAcct();
+  if (r !== last) { scroll[last] = y; scrollTo(0, t || r === "choix" || r === "reglages" ? 0 : scroll[r] || 0); last = r } else scrollTo(0, y);
+  const tab = r === "reglages" ? "compte" : ["compte", "trades", "ordre", "choix"].includes(r) ? r : "traders";
   document.querySelectorAll("nav a").forEach(a => a.getAttribute("href") === "#" + tab ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
   const n = seen ? feed.filter(e => e.t > seen).length : 0; $("badge").textContent = n || "";
-  stamp(); live(); drawChart();
+  stamp();
 }
 function stamp() {
-  const r = route(), own = r === "compte", ord = r === "ordre" || r === "choix", k = cur().mk[dexOf(ticket.coin)];
+  const r = route(), own = r === "compte" || r === "reglages", ord = r === "ordre" || r === "choix", k = cur().mk[dexOf(ticket.coin)];
   $("stamp").textContent = own ? (!cfg.addr ? "Compte à configurer" : me.t ? "Compte à " + hms(me.t) : "Lecture du compte…") : ord ? (k ? "Prix à " + hms(k.t) : "Lecture du marché…")
     : posLoading ? (posT ? "Mise à jour…" : "Chargement des positions…") : posT ? "Positions à " + hm(posT) : "Hors ligne";
   $("nettag").hidden = !cfg.testnet;
-  const e = own ? me.err : ord ? mkErr : errT; $("err").hidden = !e; $("err").textContent = e;
+  const e = own ? me.err : ord ? mkErr || (cfg.addr ? me.err : "") : errT; $("err").hidden = !e; $("err").textContent = e;
 }
+let toastT; function toast(x) { const e = $("toast"); e.textContent = x; e.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => e.hidden = true, 5e3) }
 
-// ---------- confirmation avant tout envoi ----------
-let pending = null, busy = false;
-function confirmSheet(title, lines, label, go, tone = "") {
-  pending = go; busy = false;
-  $("st").textContent = title; $("sb").innerHTML = lines.map(([a, b]) => `<div class="kv"><span>${esc(a)}</span><b>${esc(b)}</b></div>`).join("");
-  $("sr").textContent = ""; const g = $("sgo"); g.hidden = false; g.disabled = false; g.textContent = label; g.className = "act " + tone;
-  $("sx").textContent = "Retour"; $("sheet").hidden = false;
+// ---------- panneau de confirmation : rien ne part sans un appui ici ----------
+// o = { title, html, label, tone, check() -> texte d'erreur, go() -> réponse, sync() -> { label }, after(ok) }
+let sh = null, busy = false;
+function sheet(o) {
+  sh = o; busy = false; $("st").textContent = o.title; $("sb").innerHTML = o.html; $("sr").textContent = "";
+  const g = $("sgo"); g.hidden = !o.go; g.disabled = false; g.textContent = o.label || ""; g.className = "act " + (o.tone || ""); $("sx").textContent = o.go ? "Retour" : "Fermer"; $("sheet").hidden = false; syncSheet();
 }
-$("sx").onclick = () => { if (!busy) { $("sheet").hidden = true; pending = null } };
+function syncSheet() { const x = sh?.sync?.(); if (x?.label) $("sgo").textContent = x.label }
+function closeSheet() { if (!busy) { $("sheet").hidden = true; sh = null } }
+const confirmSheet = (title, lines, label, go, tone = "") => sheet({ title, html: kv(lines.map(([a, b, c]) => [esc(a), esc(b), c])), label, go, tone });
+$("sx").onclick = closeSheet; $("sheet").onclick = e => { if (e.target.id === "sheet") closeSheet() };
+addEventListener("keydown", e => { if (e.key === "Escape") closeSheet() });
 $("sgo").onclick = async () => {
-  if (busy || !pending) return; busy = true; const g = $("sgo"), go = pending; pending = null; g.disabled = true; g.textContent = "Envoi…";
-  let res;
-  try { res = explain(await go()) }
+  const o = sh; if (busy || !o?.go) return; const bad = o.check?.(); $("sr").className = "short"; $("sr").textContent = bad || ""; if (bad) return;
+  if (o.local) { o.go(); return closeSheet() }
+  busy = true; const g = $("sgo"); g.disabled = true; g.textContent = "Envoi…"; let res;
+  try { res = explain(await o.go()) }
   catch (e) { res = { ok: false, text: e.sent === false ? e.message : "Pas de réponse d'Hyperliquid. L'ordre est peut-être passé : vérifie tes positions et tes ordres en attente avant de recommencer." } }
-  busy = false; g.hidden = true; $("sr").textContent = res.text; $("sr").className = res.ok ? "long" : "short"; $("sx").textContent = "Fermer";
-  if (res.ok) ticket.src = "";
-  loadMe(true); aad = null; loadAad();
+  busy = false; g.hidden = true; $("sb").querySelectorAll("input,button").forEach(x => x.disabled = true); $("sr").textContent = res.text; $("sr").className = res.ok ? "long" : "short"; $("sx").textContent = "Fermer";
+  if (!res.ok) aad = null; o.after?.(res.ok); loadMe(true); loadAad();
 };
-const slipTxt = () => String(cfg.slip).replace(".", ",") + " %";
+$("sb").addEventListener("click", e => {
+  const b = e.target.closest("button"); if (!b || busy) return; const g = b.parentElement;
+  if (b.dataset.v && g.id) { g.querySelectorAll("button").forEach(x => x.setAttribute("aria-pressed", x === b)); sh?.pick?.(g.id, b.dataset.v) } else sh?.tap?.(b);
+  syncSheet();
+});
+$("sb").addEventListener("input", e => { sh?.input?.(e.target); syncSheet() });
+const val = id => $(id)?.value ?? "", slipTxt = () => String(cfg.slip).replace(".", ",") + " %", netLine = () => ["Réseau", cfg.testnet ? "Testnet, argent fictif" : "Mainnet, argent réel"];
+
 function review() {
   const o = buildOrder(), e = $("oerr"); e.hidden = !o.err; e.textContent = o.err || ""; if (o.err) return;
-  const m = o.m, s = cfg.slip / 100, l = [["Marché", coin(m.name) + (dexOf(m.name) ? " (" + dexOf(m.name) + ")" : "")], ["Sens", o.buy ? "Achat (long)" : "Vente (short)"],
-    ["Taille", `${nfs(o.sz)} ${coin(m.name)}, soit ${money(o.sz * o.ref)}`],
-    ["Prix", o.lim ? "Limite à " + px(o.ref) : `Au marché, ${o.buy ? "au plus" : "au moins"} ${px(roundPx(m.mid * (o.buy ? 1 + s : 1 - s), m.d))}`]];
-  l.push(o.ro ? ["Option", "Réduction seule"] : ["Levier", `${o.lev}x, marge ${o.cross ? "croisée" : "isolée"}, environ ${money(o.sz * o.ref / o.lev)}`]);
-  if (o.tp) l.push(["Take profit", px(roundPx(o.tp, m.d))]); if (o.sl) l.push(["Stop loss", px(roundPx(o.sl, m.d))]);
-  l.push(["Réseau", cfg.testnet ? "Testnet, argent fictif" : "Mainnet, argent réel"]);
-  confirmSheet("Vérifie ton ordre", l, o.buy ? "Envoyer l'achat" : "Envoyer la vente", () => sendOrder(o), o.buy ? "long" : "short");
+  const m = o.m, c = coin(m.name), l = [["Marché", pair(m) + (dexOf(m.name) && !m.spot ? " (" + dexOf(m.name) + ")" : "")], ["Sens", m.spot ? (o.buy ? "Achat" : "Vente") : o.buy ? "Achat (long)" : "Vente (short)", o.buy ? "long" : "short"], ["Type", TYPES[o.type]],
+    ["Taille", `${nfs(o.sz)} ${c}, soit ${money(o.sz * o.ref)}`]];
+  if (o.type === "market") l.push(["Prix", `Au marché, ${o.buy ? "au plus" : "au moins"} ${pf(slipPx(m, o.buy), m)}`]);
+  if (o.trig) l.push(["Déclenchement", pf(o.trig, m)]); if (o.px) l.push(["Prix limite", pf(o.px, m)]); if (o.type === "limit" && o.tif !== "Gtc") l.push(["Durée", o.tif === "Ioc" ? "Immédiat ou annulé" : "Post only"]);
+  if (o.orders) l.push(["Ordres", `${o.orders.length}, de ${pf(o.orders[0].p, m)} à ${pf(o.orders.at(-1).p, m)}`], ["Taille de chaque ordre", `${nfs(o.orders[0].s)} à ${nfs(o.orders.at(-1).s)} ${c}`]);
+  if (o.type === "trail") l.push(["Écart", nfs(o.gap) + " %"], ["Activation", o.act ? pf(o.act, m) : "Immédiate"]);
+  if (o.type === "twap") l.push(["Durée", o.min + " min"], ["Taille aléatoire", o.rnd ? "Oui" : "Non"]);
+  if (o.ro) l.push(["Option", "Réduction seule"]); else if (!m.spot) l.push(["Levier", `${o.lev}x, marge ${o.cross ? "croisée" : "isolée"}, environ ${money(o.sz * o.ref / o.lev)}`]);
+  if (o.tp) l.push(["Take profit", pf(rp(o.tp, m), m)]); if (o.sl) l.push(["Stop loss", pf(rp(o.sl, m), m)]);
+  const q = m.spot ? null : liqEst(m, o.buy ? 1 : -1, o.sz, o.ref, o.lev, o.cross); if (q) l.push(["Liquidation estimée", pf(rp(q, m), m)]); l.push(netLine());
+  sheet({ title: "Vérifie ton ordre", html: kv(l.map(([a, b, k]) => [esc(a), esc(b), k])), label: o.buy ? "Envoyer l'achat" : "Envoyer la vente", tone: o.buy ? "long" : "short", go: () => sendOrder(o), after: ok => { if (ok) { Object.assign(ticket, { src: "", size: "", pct: 0, tp: "", sl: "" }); render(true) } } });
 }
-async function askClose(c) {
-  const p = myPos().find(p => p.c === c); if (!p) return;
-  let m; try { m = await needMarket(c) } catch {} if (!m) { me.err = "Marché indisponible pour le moment : la position n'a pas été touchée."; return stamp() }
-  confirmSheet(`Clôturer ${coin(c)} ${side(p.sz)}`, [["Taille", `${nfs(Math.abs(p.sz))} ${coin(c)}, soit ${money(p.v)}`], ["Prix", `Au marché, glissement maximal ${slipTxt()}`], ["PnL latent", sgm(p.u)], ["Réseau", cfg.testnet ? "Testnet, argent fictif" : "Mainnet, argent réel"]],
-    "Clôturer la position", async () => {
-      await freshMid(m); const buy = p.sz < 0, s = cfg.slip / 100;
-      return send({ type: "order", orders: [{ a: m.id, b: buy, p: wire(roundPx(m.mid * (buy ? 1 + s : 1 - s), m.d)), s: wire(Math.abs(p.sz)), r: true, t: { limit: { tif: "Ioc" } } }], grouping: "na" });
-    }, "short");
+async function withMarket(c) { let m; try { m = await needMarket(c) } catch {} if (!m) toast("Marché indisponible pour le moment : rien n'a été envoyé."); return m }
+const sizeChips = '<div class="seg" id="pc">' + [25, 50, 75, 100].map(v => `<button type="button" data-v="${v}" aria-pressed="${v === 100}">${v} %</button>`).join("") + "</div>";
+async function askClose(c, kind) {
+  const p = posOf(c), m = p && await withMarket(c); if (!m) return; let q = 100; const buy = p.sz < 0, s = () => q === 100 ? Math.abs(p.sz) : roundSz(Math.abs(p.sz) * q / 100, m.d), lim = kind === "limit";
+  sheet({ title: `Clôturer ${coin(c)} ${side(p.sz)}`, tone: "short", html: sizeChips + (lim ? fld("cpx", "Prix limite", raw(rp(m.mid, m))) : "") + kv([["Taille", '<i id="cs"></i>'], ["Prix", lim ? "Limite, réduction seule" : "Au marché, glissement maximal " + slipTxt()], ["PnL estimé", '<i id="cu"></i>'], netLine()]),
+    label: "Clôturer", pick: (g, v) => q = +v, sync() { const x = lim ? num(val("cpx")) : m.mid, u = (x - p.e) * s() * Math.sign(p.sz); $("cs").textContent = `${nfs(s())} ${coin(c)}, soit ${money(s() * x)}`; $("cu").textContent = sgm(u); $("cu").className = cls(u); return { label: `Clôturer ${q} % ${lim ? "en limite" : "au marché"}` } },
+    check: () => !(s() > 0) ? "Taille trop petite." : lim && !(num(val("cpx")) > 0) ? "Indique un prix limite." : "",
+    go: async () => { const x = num(val("cpx")), sz = s(); if (!lim) await freshMid(m); return send({ type: "order", orders: [mk1(m, buy, lim ? x : slipPx(m, buy), sz, true, lim1(lim ? "Gtc" : "Ioc"))], grouping: "na" }) } });
+}
+async function askReverse(c) {
+  const p = posOf(c), m = p && await withMarket(c); if (!m) return; const buy = p.sz < 0, s = Math.abs(p.sz);
+  confirmSheet(`Inverser ${coin(c)} ${side(p.sz)}`, [["Nouvelle position", `${side(-p.sz)} ${nfs(s)} ${coin(c)}`, cls(-p.sz)], ["Ordre envoyé", `${buy ? "Achat" : "Vente"} de ${nfs(2 * s)} ${coin(c)}, soit ${money(2 * p.v)}`], ["Prix", "Au marché, glissement maximal " + slipTxt()], ["PnL réalisé", sgm(p.u), cls(p.u)], netLine()], "Inverser la position",
+    async () => { await freshMid(m); return send({ type: "order", orders: [mk1(m, buy, slipPx(m, buy), roundSz(2 * s, m.d), false, lim1("Ioc"))], grouping: "na" }) }, buy ? "long" : "short");
+}
+async function askTpsl(c) {
+  const p = posOf(c), m = p && await withMarket(c); if (!m) return; const { tp, sl } = tpslOf(p), up = p.sz > 0, s = Math.abs(p.sz), lev = p.lev || 1;
+  const cur_ = (l, o) => o.map(o => `<div class="kv"><span>${l} actuel</span><b>${pf(+o.triggerPx, m)} <button class="tx short" data-x="${esc(o.oid)}">annuler</button></b></div>`).join(""), u = x => (x - p.e) * p.sz;
+  sheet({ title: `TP / SL ${coin(c)} ${side(p.sz)}`, label: "Placer", html: kv([["Entrée", pf(p.e, m)], ["Prix actuel", pf(m.mid, m)]]) + cur_("Take profit", tp) + cur_("Stop loss", sl) + (tp.length ? "" : fld("xtp", "Take profit", "", "Prix") + '<p class="mut" id="xtpn"></p>') + (sl.length ? "" : fld("xsl", "Stop loss", "", "Prix") + '<p class="mut" id="xsln"></p>') + `<p class="mut">Au marché une fois le prix atteint, pour toute la position.</p>`,
+    sync() { for (const i of ["xtp", "xsl"]) if ($(i)) { const x = num(val(i)); $(i + "n").textContent = x ? `PnL estimé ${sgm(u(x))}, soit ${pct(u(x) / (p.e * s / lev) * 100, 1)}` : "" } if (tp.length && sl.length) $("sgo").hidden = true },
+    tap(b) { if (b.dataset.x) askCancel(b.dataset.x, c) },
+    check() { const a = num(val("xtp")), b = num(val("xsl")); return !a && !b ? "Indique un take profit ou un stop loss." : a && (up ? a <= m.mid : a >= m.mid) ? `Le take profit doit être ${up ? "au-dessus" : "en dessous"} du prix actuel.` : b && (up ? b >= m.mid : b <= m.mid) ? `Le stop loss doit être ${up ? "en dessous" : "au-dessus"} du prix actuel.` : "" },
+    go: () => { const a = num(val("xtp")), b = num(val("xsl")), o = []; if (a) o.push(trigMkt(m, !up, s, true, a, "tp")); if (b) o.push(trigMkt(m, !up, s, true, b, "sl")); return send({ type: "order", orders: o, grouping: "positionTpsl" }) } });
+}
+async function askMargin(c) {
+  const p = posOf(c), m = p && await withMarket(c); if (!m) return; let add = 1;
+  sheet({ title: `Marge ${coin(c)}`, label: "Ajouter", html: seg("mdir", "1", [["1", "Ajouter"], ["-1", "Retirer"]]) + fld("mam", "Montant", "", "0", `<span class="un">${esc(quote(m))}</span>`) + kv([["Marge actuelle", money(p.mu)], ["Liquidation actuelle", pf(p.liq, m)], netLine()]),
+    pick: (g, v) => add = +v, sync: () => ({ label: add > 0 ? "Ajouter de la marge" : "Retirer de la marge" }), check: () => num(val("mam")) > 0 ? "" : "Indique un montant.",
+    go: () => send({ type: "updateIsolatedMargin", asset: m.id, isBuy: true, ntli: add * Math.round(num(val("mam")) * 1e6) }) });
+}
+function askLever() {
+  const m = market(ticket.coin); if (!m || m.spot) return; let cross = !m.iso && ticket.cross, lev = levOf(m);
+  sheet({ title: `Marge et levier ${coin(m.name)}`, local: !key, label: "Confirmer", html: (m.iso ? `<p class="mut">Ce marché n'accepte que la marge isolée.</p>` : seg("mm", cross ? "cross" : "iso", [["cross", "Croisée"], ["iso", "Isolée"]])) + `<p class="mut" id="mmn"></p><div class="big" id="lvv"></div><input type="range" id="lvr" min="1" max="${m.max}" step="1" value="${lev}" aria-label="Levier"><div class="ends"><span>1x</span><span>${m.max}x</span></div>`,
+    pick: (g, v) => cross = v === "cross", input: t => lev = +t.value, sync() { $("lvv").textContent = lev + "x"; $("mmn").textContent = cross ? "Toutes tes positions croisées partagent la même marge : une perte peut entamer tout le solde disponible." : "La perte est limitée à la marge affectée à cette position."; return { label: `Confirmer ${lev}x, marge ${cross ? "croisée" : "isolée"}` } },
+    go: () => { const set = () => { ticket.lev = String(lev); ticket.cross = cross; render(true) }; if (!key) return set(); return setLev(m, lev, cross).then(r => { if (r.status === "ok") set(); return r }) } });
 }
 async function askCancel(oid, c) {
-  const o = me.orders.find(o => String(o.oid) === String(oid)); if (!o) return;
-  let m; try { m = await needMarket(c) } catch {} if (!m) { me.err = "Marché indisponible pour le moment : l'ordre n'a pas été touché."; return stamp() }
-  confirmSheet("Annuler cet ordre", [["Ordre", `${o.side === "B" ? "Achat" : "Vente"} ${nfs(+o.sz)} ${coin(c)}`], ["Prix", o.isTrigger ? "Déclenchement à " + px(+o.triggerPx) : px(+o.limitPx)]], "Annuler l'ordre", () => send({ type: "cancel", cancels: [{ a: m.id, o: +o.oid }] }), "short");
+  const o = me.orders.find(o => String(o.oid) === String(oid)), m = o && await withMarket(c); if (!m) return;
+  confirmSheet("Annuler cet ordre", [["Ordre", `${OT[o.orderType] || o.orderType}, ${o.side === "B" ? "achat" : "vente"} ${+o.sz ? nfs(+o.sz) + " " : ""}${coin(c)}`], ["Prix", /^Trail/.test(o.orderType) ? "Suit le prix" : o.isTrigger ? "Déclenchement à " + pf(+o.triggerPx, m) : pf(+o.limitPx, m)]], "Annuler l'ordre", () => send({ type: "cancel", cancels: [{ a: m.id, o: +o.oid }] }), "short");
 }
+async function askCancelAll() {
+  const l = me.orders.slice(), ms = await Promise.all(l.map(o => needMarket(o.coin).catch(() => null))); if (ms.some(m => !m)) return toast("Un marché est indisponible : rien n'a été envoyé.");
+  confirmSheet("Annuler tous les ordres", [["Ordres en attente", String(l.length)], ["Attention", "Les TP et SL sont aussi annulés"], netLine()], `Annuler ${l.length} ordres`, () => send({ type: "cancel", cancels: l.map((o, i) => ({ a: ms[i].id, o: +o.oid })) }), "short");
+}
+async function askCloseAll() {
+  const l = myPos(), ms = await Promise.all(l.map(p => needMarket(p.c).catch(() => null))); if (ms.some(m => !m)) return toast("Un marché est indisponible : rien n'a été envoyé.");
+  confirmSheet("Clôturer toutes les positions", [["Positions", String(l.length)], ["Valeur totale", money(l.reduce((s, p) => s + p.v, 0))], ["PnL latent", sgm(l.reduce((s, p) => s + p.u, 0))], ["Prix", "Au marché, glissement maximal " + slipTxt()], netLine()], `Clôturer ${l.length} positions`, async () => {
+    for (const d of new Set(l.map(p => dexOf(p.c)))) try { await refreshMids(d, "now") } catch { throw stop("Hyperliquid ne répond pas : rien n'a été envoyé.") }
+    return send({ type: "order", orders: l.map((p, i) => mk1(ms[i], p.sz < 0, slipPx(ms[i], p.sz < 0), Math.abs(p.sz), true, lim1("Ioc"))), grouping: "na" });
+  }, "short");
+}
+async function askEdit(oid) {   // l'ancien ordre est annulé, puis le nouveau est placé seulement si l'annulation a réussi
+  const o = me.orders.find(o => String(o.oid) === String(oid)), m = o && await withMarket(o.coin); if (!m) return; const buy = o.side === "B", whole = o.isPositionTpsl && !+o.sz, mkt = o.isTrigger && /Market/.test(o.orderType), tp = /^Take/.test(o.orderType);
+  sheet({ title: `Modifier ${coin(o.coin)}`, label: "Remplacer l'ordre", html: kv([["Ordre", `${esc(OT[o.orderType] || o.orderType)}, ${buy ? "achat" : "vente"}`], ["Prix actuel", pf(m.mid, m)]]) + (o.isTrigger ? fld("etr", "Déclench.", raw(+o.triggerPx)) : "") + (mkt ? "" : fld("epx", "Prix limite", raw(+o.limitPx))) + (whole ? "" : fld("esz", "Taille", raw(+o.sz), "", `<span class="un">${esc(coin(o.coin))}</span>`)) + `<p class="mut">L'ordre actuel est annulé, puis remplacé.</p>` + kv([netLine()]),
+    check() { const a = num(val("etr")), up = tp !== buy; return o.isTrigger && (!(a > 0) || (up ? a <= m.mid : a >= m.mid)) ? `Le déclenchement doit être ${up ? "au-dessus" : "en dessous"} du prix actuel.` : !mkt && !(num(val("epx")) > 0) ? "Indique un prix limite." : !whole && !(roundSz(num(val("esz")), m.d) > 0) ? "Indique une taille." : "" },
+    go: async () => {
+      const a = num(val("etr")), b = num(val("epx")), p = posOf(o.coin), s = whole ? Math.abs(p?.sz || 0) : roundSz(num(val("esz")), m.d), k = tp ? "tp" : "sl"; if (!(s > 0)) throw stop("La position n'existe plus : rien n'a été envoyé.");
+      const n = !o.isTrigger ? mk1(m, buy, b, s, !!o.reduceOnly, lim1(["Gtc", "Alo"].includes(o.tif) ? o.tif : "Gtc")) : mkt ? trigMkt(m, buy, s, !!o.reduceOnly, a, k) : mk1(m, buy, b, s, !!o.reduceOnly, trg1(m, a, k, false));
+      const r = await send({ type: "cancel", cancels: [{ a: m.id, o: +o.oid }] }), e = explain(r); if (!e.ok) throw stop("L'ordre n'a pas pu être annulé, il n'a pas été remplacé. " + e.text);
+      let r2; try { r2 = await send({ type: "order", orders: [n], grouping: o.isPositionTpsl ? "positionTpsl" : "na" }) } catch { throw stop("L'ancien ordre est annulé, mais le nouveau est sans réponse : vérifie tes ordres en attente.") }
+      const e2 = explain(r2); if (!e2.ok) throw stop("L'ancien ordre est annulé, mais le nouveau a été refusé. " + e2.text); return r2;
+    } });
+}
+async function askTwap(id, c) { const m = await withMarket(c); if (m) confirmSheet(`Arrêter le TWAP ${coin(c)}`, [["Effet", "Les ordres restants ne seront pas envoyés"], netLine()], "Arrêter le TWAP", () => send({ type: "twapCancel", a: m.id, t: +id }), "short") }
+function pickPro() {
+  const m = market(ticket.coin); sheet({ title: "Type d'ordre", html: Object.keys(HELP).filter(k => !m?.spot || SPOT.includes(k)).map(k => `<button class="row" data-t="${k}"><b>${TYPES[k]}</b><div class="mut">${HELP[k]}</div></button>`).join(""), tap(b) { if (b.dataset.t) { ticket.type = b.dataset.t; closeSheet(); render(true) } } });
+}
+function pickGroup() { const m = market(ticket.coin); if (m) sheet({ title: "Regroupement des prix", html: groups(m).map((g, i) => `<button class="row" data-g="${i}"><b>${nfs(g.t)}</b>${i === grp ? ' <span class="mut">actuel</span>' : ""}</button>`).join(""), tap(b) { if (b.dataset.g) { grp = +b.dataset.g; book2 = { coin: "", b: [], a: [], t: 0 }; closeSheet(); paintBook(); feeds() } } }) }
 
 // ---------- gestes ----------
 function go(h) { if (route() === h) render(true); else location.hash = h }
-function enter() { const r = route(); if (r === "compte") loadMe(!me.t || Date.now() - me.t > 6e4); else if (r === "ordre") selectCoin(ticket.coin); else if (r === "choix") openPicker() }
-addEventListener("hashchange", () => { render(true); enter() });
-$("refresh").onclick = () => { const r = route(); if (r === "compte") loadMe(true); else if (r === "choix") { mkErr = ""; stamp(); openPicker() } else if (r === "ordre") { delete cur().mk[dexOf(ticket.coin)]; selectCoin(ticket.coin) } else { refreshPos(); refreshFills() } };
+function enter() { const r = route(); feeds(); if (r === "compte" || r === "ordre" || r === "reglages") loadMe(!me.t || Date.now() - me.t > 6e4); if (r === "ordre") selectCoin(ticket.coin); else if (r === "choix") openPicker(); }
+addEventListener("hashchange", () => { closeSheet(); render(true); enter() });
+$("refresh").onclick = () => { const r = route(); if (r === "compte" || r === "reglages") { softT = 0; loadMe(true) } else if (r === "choix") { mkErr = ""; cur().mk = {}; stamp(); openPicker() } else if (r === "ordre") { delete cur().mk[dexOf(ticket.coin)]; selectCoin(ticket.coin) } else { refreshPos(); refreshFills() } };
+function setFav(c) { favs = favs.includes(c) ? favs.filter(x => x !== c) : [...favs, c]; store.set("favs", favs) }
 $("view").addEventListener("click", e => {
+  const bk = e.target.closest(".bk .br"); if (bk?.dataset.px) { const m = market(ticket.coin), p = raw(rp(+bk.dataset.px, m)); if (ticket.type === "scale") ticket.type = "limit"; if (needTrig() && !needPx()) ticket.trig = p; else { if (!needPx()) ticket.type = "limit"; ticket.px = p } $("tform").innerHTML = vForm(); return calc() }
   const b = e.target.closest("button"); if (!b) return; const g = b.parentElement.id, v = b.dataset.v, d = b.dataset;
-  if (d.coin) { selectCoin(d.coin); return go("ordre") }
-  if (d.trade) { ticket.src = ""; selectCoin(d.trade); return go("ordre") }
-  if (d.close) return askClose(d.close);
-  if (d.cancel) return askCancel(d.cancel, d.c);
+  if (d.fav) { setFav(d.fav); return paintPick() }
+  if (d.coin) { scroll.ordre = 0; ticket.src = ""; selectCoin(d.coin); return go("ordre") }
+  if (d.trade) { scroll.ordre = 0; ticket.src = ""; selectCoin(d.trade); if (route() === "ordre") scrollTo(0, 0); return go("ordre") }
+  if (d.close) return askClose(d.close, d.k); if (d.rev) return askReverse(d.rev); if (d.tpsl) return askTpsl(d.tpsl); if (d.margin) return askMargin(d.margin);
+  if (d.cancel) return askCancel(d.cancel, d.c); if (d.edit) return askEdit(d.edit); if (d.twap) return askTwap(d.twap, d.c);
   if (d.copy) {
     const [a, c] = d.copy.split("|"), t = curTrader(), p = t && book(t).ps.find(p => p.a === a && p.c === c); if (!p) return;
-    ticket = { ...ticket, side: Math.sign(p.sz), type: "market", usd: "", ro: false, src: `Copie de ${name(t)} : ${coin(c)} ${side(p.sz)} ${p.lev ?? "?"}x, ${usd(p.v)}, entrée ${px(p.e)}. Choisis ta taille.` };
-    selectCoin(c).then(() => { const m = market(c); if (m && p.lev) { ticket.lev = String(Math.min(p.lev, m.max)); if (route() === "ordre") render(true) } });
+    scroll.ordre = 0; Object.assign(ticket, { side: Math.sign(p.sz), type: "market", size: "", pct: 0, ro: false }); const s = `Copie de ${name(t)} : ${coin(c)} ${side(p.sz)} ${p.lev ?? "?"}x, ${usd(p.v)}, entrée ${px(p.e)}. Choisis ta taille.`;
+    selectCoin(c).then(() => { const m = market(c); if (m && p.lev) { ticket.lev = String(Math.min(p.lev, m.max)); if (route() === "ordre") render(true) } }); ticket.src = s;
     return go("ordre");
   }
-  if (b.id === "pushbtn") return pushToggle();
-  if (b.id === "pick") return go("choix");
-  if (b.id === "review") return review();
-  if (b.id === "delkey") { key = keyAddr = ""; store.del("key"); me.agents = null; return render(true) }
-  if (b.id === "del") { const t = curTrader(); extra = extra.filter(x => x.id !== t.id); store.set("extra", extra); buildTraders(store.get("links", [])); return go("traders") }
-  if (g === "sort") store.set("sort", sort = v); else if (g === "period") period = v;
+  if (b.classList.contains("grpb")) return pickGroup();
+  if (b.id === "unit" || b.classList.contains("unitb")) { const m = market(ticket.coin), ref = refPx(m), x = num(ticket.size); ticket.unit = ticket.unit === "coin" ? "usd" : "coin"; store.set("unit", ticket.unit); if (x > 0) ticket.size = raw(ticket.unit === "coin" ? roundSz(x / ref, m.d) : +(x * ref).toFixed(2)); $("tform").innerHTML = vForm(); calc(); return paintBook() }
+  if (d.fill === "mid") { const m = market(ticket.coin); ticket.px = raw(rp(m.mid, m)); $("lpx").value = ticket.px; return calc() }
+  const act = { pushbtn: pushToggle, pick: () => go("choix"), review, levb: askLever, levb2: askLever, pro: pickPro, closeall: askCloseAll, cancelall: askCancelAll, fav: () => { setFav(ticket.coin); paintHeadBox() }, emab: () => { store.set("ema", ema = !ema); paintPanel() }, tallb: () => { tall = !tall; paintPanel() },
+    delkey: () => { key = keyAddr = ""; store.del("key"); me.agents = null; render(true) }, del: () => { const t = curTrader(); extra = extra.filter(x => x.id !== t.id); store.set("extra", extra); buildTraders(store.get("links", [])); go("traders") } }[b.id];
+  if (act) return act();
+  if (g === "ptab") { ptab = v; return paintPanel() } if (g === "iv") { store.set("iv", iv = v); paintPanel(); feeds(); return loadCandles() }
+  if (g === "atab") { atab = v; paintAcct(); if (v === "funding" || v === "hist") loadExtra(v); return }
+  if (g === "cat") pickCat = v; else if (g === "msort") { pickSort = v; b.parentElement.querySelectorAll("button").forEach(x => x.setAttribute("aria-pressed", x === b)); return paintPick() }
+  else if (g === "sort") store.set("sort", sort = v); else if (g === "period") period = v;
   else if (g === "tv") return go(v);
-  else if (g === "side") ticket.side = +v; else if (g === "otype") ticket.type = v; else if (g === "marg") ticket.cross = v === "cross";
-  else if (g === "iv") { store.set("iv", iv = v); loadCandles() }
+  else if (g === "side") ticket.side = +v; else if (g === "otype") ticket.type = v;
   else if (g === "slip") { cfg.slip = +v; store.set("cfg", cfg) }
-  else if (g === "net") { if ((v === "test") === cfg.testnet) return; cfg.testnet = v === "test"; store.set("cfg", cfg); resetMe(); loadMe(true) }
+  else if (g === "net") { if ((v === "test") === cfg.testnet) return; cfg.testnet = v === "test"; store.set("cfg", cfg); resetMe(); feeds(); loadMe(true) }
   else return;
-  render(true);
+  render(true); if (g === "side" && ticket.pct) fromPct();
 });
+const FIELD = { size: "size", lpx: "px", trig: "trig", tp: "tp", sl: "sl", s0: "s0", s1: "s1", scn: "n", skew: "skew", tmin: "min", gap: "gap", actp: "act" };
 $("view").addEventListener("input", e => {
-  const t = e.target, k = { usd: "usd", lpx: "px", lev: "lev", tp: "tp", sl: "sl" }[t.id];
-  if (k) { ticket[k] = t.value; live() } else if (t.id === "ro") ticket.ro = t.checked;
-  else if (t.id === "q") { pickQ = t.value; $("mklist").innerHTML = pickRows() }
+  const t = e.target, k = FIELD[t.id];
+  if (k && route() === "ordre") { ticket[k] = t.value; if (k === "size") toPct(); return calc() }
+  if (t.id === "pct") { ticket.pct = +t.value; return fromPct() }
+  if (t.id === "q") { pickQ = t.value; paintPick() }
+});
+$("view").addEventListener("change", e => {
+  const t = e.target;
+  if (t.id === "tif") ticket.tif = t.value; else if (t.id === "rnd") ticket.rnd = t.checked;
+  else if (t.id === "ro" || t.id === "tpslb") { ticket[t.id === "ro" ? "ro" : "tpsl"] = t.checked; $("tform").innerHTML = vForm(); if (ticket.pct) fromPct(); calc(); paintBook() }
 });
 $("view").addEventListener("submit", e => {
   e.preventDefault(); const f = e.target.id, say = (id, m) => { $(id).hidden = !m; $(id).textContent = m };
@@ -573,14 +912,14 @@ $("view").addEventListener("submit", e => {
   if (f === "setaddr") {
     const a = $("myaddr").value.trim().toLowerCase(); if (!/^0x[0-9a-f]{40}$/.test(a)) return say("addrerr", "Cette adresse n'est pas valide : 0x suivi de 40 caractères.");
     if (a === keyAddr) return say("addrerr", "Cette adresse est celle de ta clé API. Indique l'adresse de ton compte principal.");
-    cfg.addr = a; store.set("cfg", cfg); resetMe(); document.activeElement.blur(); render(true); return loadMe(true);
+    cfg.addr = a; store.set("cfg", cfg); resetMe(); document.activeElement.blur(); render(true); feeds(); return loadMe(true);
   }
   if (f === "setkey") {
     const k = $("apikey").value.replace(/[\s"'\u200b]/g, "");
     if (/^(0x)?[0-9a-fA-F]{40}$/.test(k)) return say("keyerr", "C'est l'adresse de la clé API (40 caractères), pas sa clé privée. La clé privée fait 64 caractères : Hyperliquid l'affiche une seule fois, au moment où tu crées la clé. Si tu ne l'as plus, crée une nouvelle clé.");
     if (!validKey(k)) return say("keyerr", `Cette clé n'est pas valide : il faut 64 caractères hexadécimaux (0 à 9, a à f), avec ou sans 0x. Reçu : ${k.replace(/^0x/, "").length} caractères.`);
     const a = addressOf(k); if (a === cfg.addr) return say("keyerr", "C'est la clé de ton wallet principal. Ne l'enregistre pas ici : crée une clé API sur app.hyperliquid.xyz/API.");
-    key = k.startsWith("0x") ? k : "0x" + k; keyAddr = a; store.set("key", key); $("apikey").value = ""; document.activeElement.blur(); render(true); return loadMe(true);
+    key = k.startsWith("0x") ? k : "0x" + k; keyAddr = a; store.set("key", key); softT = 0; $("apikey").value = ""; document.activeElement.blur(); render(true); return loadMe(true);
   }
   if (f !== "add") return;
   const a = $("addr").value.trim().toLowerCase(), bad = !/^0x[0-9a-f]{40}$/.test(a) ? "Cette adresse n'est pas valide : 0x suivi de 40 caractères." : traders.some(t => t.accts.includes(a)) ? "Ce compte est déjà suivi." : "";
@@ -620,20 +959,22 @@ const pushBox = () => !push.can ? `<p class="note">Pour recevoir les alertes en 
   : `<p class="note">${push.on ? "Notifications activées sur cet appareil, aux mêmes seuils que ntfy." : "Reçois une notification à chaque nouveau trade, aux mêmes seuils que ntfy."} <button class="txt" id="pushbtn">${push.on ? "Désactiver" : "Activer les notifications"}</button>${push.err ? `<br><span class="short">${esc(push.err)}</span>` : ""}</p>`;
 
 // ---------- rythme : seulement quand l'app est à l'écran ----------
-const onTraders = () => !["compte", "ordre", "choix"].includes(route());
 setInterval(() => {   // suivi : positions toutes les minutes, ordres toutes les 2 minutes
-  if (document.hidden || !onTraders()) return;
+  if (document.hidden || ownRoutes.includes(route())) return;
   if (Date.now() - posT > 6e4) refreshPos(); if (fillsT && Date.now() - fillsT > 12e4) refreshFills();
 }, 5e3);
-setInterval(() => {   // prix du marché choisi toutes les 3 secondes
-  const c = ticket.coin; if (document.hidden || route() !== "ordre" || !market(c) || !$("sheet").hidden) return;
-  if (Date.now() - candles.t > 2e4) loadCandles();
-  refreshMids(dexOf(c)).then(() => { mkErr = ""; stamp(); live(); drawChart() }, () => { mkErr = "Prix en retard : Hyperliquid ne répond pas."; stamp() });
+setInterval(() => {   // secours si le flux en direct est coupé : prix toutes les 3 secondes
+  const c = ticket.coin; if (document.hidden || route() !== "ordre" || !market(c)) return;
+  if (Date.now() - candles.t > (live.ok() ? 3e5 : 2e4)) loadCandles();
+  if (Date.now() - bboT > 6e3) refreshMids(dexOf(c)).then(() => { mkErr = ""; stamp(); tickCandle(market(c).mid); paintHead() }, () => { mkErr = "Prix en retard : Hyperliquid ne répond pas."; stamp() });
 }, 3e3);
+setInterval(() => { if (!document.hidden && route() === "ordre") { paintHead(); if (myPos().some(p => p.c === ticket.coin) && atab === "pos") soon("acct", paintAcct) } }, 1e3);
+setInterval(() => { if (!document.hidden && route() === "choix") for (const d of ["", "xyz"]) if (cur().mk[d]) refreshMids(d).then(paintPick, () => {}) }, 6e3);
 let n10 = 0;
-setInterval(() => { if (!document.hidden && route() === "compte" && cfg.addr) loadMe(++n10 % 6 === 0) }, 1e4);   // compte toutes les 10 secondes
-document.addEventListener("visibilitychange", () => { if (document.hidden) return; enter(); if (onTraders() && Date.now() - posT > 15e3) { refreshPos(); if (fillsT) refreshFills() } });
+setInterval(() => { if (!document.hidden && cfg.addr && ["compte", "ordre"].includes(route())) loadMe(++n10 % 6 === 0) }, 1e4);   // compte toutes les 10 secondes
+document.addEventListener("visibilitychange", () => { if (document.hidden) return; enter(); if (!ownRoutes.includes(route()) && Date.now() - posT > 15e3) { refreshPos(); if (fillsT) refreshFills() } });
 
 render(true); enter(); pushInit();
 fetch(LINKS).then(r => r.json()).then(j => { store.set("links", j.liens || []); buildTraders(j.liens || []) }).catch(() => {})
-  .finally(async () => { await refreshPos(); await refreshFills(); scanDexs().catch(() => {}) });
+  .finally(async () => { if (ownRoutes.includes(route())) await new Promise(r => setTimeout(r, 4e3));   // ton compte d'abord, le suivi des traders ensuite
+    await refreshPos(); await refreshFills(); scanDexs().catch(() => {}) });
