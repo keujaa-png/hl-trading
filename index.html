@@ -97,7 +97,8 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:20px;heigh
 dl{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 10px;margin:8px 0 0;font-size:13px}dt{color:var(--mut);font-size:11px}dd{margin:0}
 /* compte et marchés */
 .ah{display:flex;justify-content:space-between;align-items:flex-start}.big{font-size:28px;font-weight:650;letter-spacing:-.02em;line-height:1.2;margin:0}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px;margin:12px 0}.sp{display:block;width:100%;height:110px;margin:8px 0 0}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px;margin:12px 0}.spw{position:relative;margin:8px 0 0;touch-action:pan-y;cursor:crosshair;-webkit-user-select:none;user-select:none}.sp{display:block;width:100%;height:110px}
+.spl{position:absolute;top:0;bottom:0;width:1px;background:var(--mut);pointer-events:none}.spd{position:absolute;width:9px;height:9px;margin:-4.5px;border-radius:50%;background:currentColor;box-shadow:0 0 0 2px var(--bg);pointer-events:none}.spt{position:absolute;top:-20px;background:var(--soft);border:1px solid var(--line);border-radius:5px;padding:1px 7px;font-size:12px;font-weight:600;white-space:nowrap;pointer-events:none}
 #q{margin:2px 0 2px}.mh,.mm{display:grid;grid-template-columns:1.5fr .8fr 1fr;gap:8px;flex:1}.mh{grid-template-columns:1.5fr .45fr .35fr 1fr;margin-left:34px}.mh button{font-size:11px;color:var(--mut);min-height:34px}.mh button:nth-child(n+2){text-align:right}.mh [aria-pressed=true]{color:var(--acc)}
 .mr{display:flex;align-items:center;border-bottom:1px solid var(--line)}.mr .ib{width:34px;margin-left:-6px}.mr .ib svg{width:16px;height:16px}.mm{align-items:center;padding:9px 0;min-height:54px}.mm small{display:block;color:var(--mut)}.mm small.long{color:var(--long)}.mm small.short{color:var(--short)}.mm b{font-weight:600;font-size:14px}.mf,.mp{text-align:right}
 /* suivi des traders */
@@ -137,6 +138,6 @@ nav svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.9;st
 <a href="#compte"><svg viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="13" rx="2.500"/><path d="M3 10h18M16 15h2"/></svg>Compte</a>
 </div></nav>
 <script src="sha3.js"></script>
-<script type="module" src="app.js?v=6"></script>
+<script type="module" src="app.js?v=7"></script>
 </body>
 </html>

@@ -604,12 +604,25 @@ function paintAcct() {
 }
 
 // --- écran Compte ---
-function spark(c, label) { const lo = Math.min(0, ...c), hi = Math.max(0, ...c), y = v => 104 - 98 * (v - lo) / (hi - lo || 1), e = c.at(-1); return `<svg class="sp" viewBox="0 0 320 110" preserveAspectRatio="none" role="img" aria-label="${label}"><line x1="0" x2="320" y1="${y(0)}" y2="${y(0)}" stroke="var(--line)" vector-effect="non-scaling-stroke"/><path d="M${c.map((v, i) => (i * 320 / (c.length - 1)).toFixed(1) + " " + y(v).toFixed(1)).join("L")}" fill="none" stroke="var(--${e < 0 ? "short" : "long"})" stroke-width="2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/></svg>` }
+let sparkN = 0, scrubW = null; const sparks = new Map();   // courbes affichées : valeurs et dates, pour la lecture au doigt
+function spark(c, label, t) {
+  const lo = Math.min(0, ...c), hi = Math.max(0, ...c), y = v => 104 - 98 * (v - lo) / (hi - lo || 1), e = c.at(-1), id = ++sparkN;
+  sparks.set(id, { c, t, lo, hi }); if (sparks.size > 8) sparks.delete(sparks.keys().next().value);
+  return `<div class="spw" data-sp="${id}"><svg class="sp" viewBox="0 0 320 110" preserveAspectRatio="none" role="img" aria-label="${label}"><line x1="0" x2="320" y1="${y(0)}" y2="${y(0)}" stroke="var(--line)" vector-effect="non-scaling-stroke"/><path d="M${c.map((v, i) => (i * 320 / (c.length - 1)).toFixed(1) + " " + y(v).toFixed(1)).join("L")}" fill="none" stroke="var(--${e < 0 ? "short" : "long"})" stroke-width="2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/></svg><i class="spl" hidden></i><i class="spd" hidden></i><b class="spt" hidden></b></div>`;
+}
+function scrubAt(w, x) {
+  const k = sparks.get(+w.dataset.sp); if (!k) return; const b = w.getBoundingClientRect(), n = k.c.length, i = Math.max(0, Math.min(n - 1, Math.round((x - b.left) / b.width * (n - 1)))), v = k.c[i], px = i / (n - 1) * 100;
+  const [l, d, t] = w.querySelectorAll(".spl,.spd,.spt"), T = k.t?.[i], long = k.t && k.t.at(-1) - k.t[0] > 45 * DAY;
+  l.style.left = d.style.left = px + "%"; d.style.top = (104 - 98 * (v - k.lo) / (k.hi - k.lo || 1)) / 110 * 100 + "%"; d.className = "spd " + cls(v);
+  t.textContent = sgm(v) + (T ? " · " + (long ? new Date(T).toLocaleDateString("fr-FR", { day: "numeric", month: "short", year: "numeric" }) : dhm(T)) : ""); t.style.left = Math.max(0, Math.min(100, px)) + "%"; t.style.transform = `translateX(-${Math.max(0, Math.min(100, px))}%)`;
+  l.hidden = d.hidden = t.hidden = false;
+}
+function scrubEnd() { if (!scrubW) return; scrubW.querySelectorAll(".spl,.spd,.spt").forEach(x => x.hidden = true); scrubW = null }
 function vAccount() {
   if (!cfg.addr) return `<h1>Ton compte</h1><p class="mut">Entre l'adresse de ton compte Hyperliquid pour voir ton solde, tes positions et tes ordres.</p><a class="act" href="#reglages">Connecter mon compte</a>`;
   const S = Object.values(me.sum), sum = k => S.reduce((s, x) => s + x[k], 0), U = myPos().reduce((s, p) => s + liveU(p).u, 0), M = sum("m"), n = sum("n"), T = me.total >= 0 ? me.total : sum("v") + bal("USDC"), P = me.port?.[period], c = P?.pnlHistory?.map(x => +x[1]) || [];
   return `<div class="ah"><div><span class="mut">Valeur totale</span><h1 class="big">${me.t ? money(T) : "…"}</h1><span class="mut">${short(cfg.addr)}</span></div><a class="ib" href="#reglages" aria-label="Réglages">${ICO.gear}</a></div>
-  <div class="card"><div class="l1"><span class="mut">PnL</span><b class="${cls(c.at(-1) || 0)}">${c.length ? sgm(c.at(-1)) : "–"}</b></div>${c.length > 1 ? spark(c, "Évolution du PnL de ton compte") : ""}${seg("period", period, [["day", "24 h"], ["week", "7 j"], ["month", "30 j"], ["allTime", "Total"]])}</div>
+  <div class="card"><div class="l1"><span class="mut">PnL</span><b class="${cls(c.at(-1) || 0)}">${c.length ? sgm(c.at(-1)) : "–"}</b></div>${c.length > 1 ? spark(c, "Évolution du PnL de ton compte", P.pnlHistory.map(x => x[0])) : ""}${seg("period", period, [["day", "24 h"], ["week", "7 j"], ["month", "30 j"], ["allTime", "Total"]])}</div>
   <div class="card">${kv([["PnL latent", sgm(U), cls(U)], ["Marge utilisée", money(M)], ["Exposition", money(n)], ["Levier du compte", T > 0 ? nf(n / T, 2) + "x" : "–"], ["Marge de maintenance", money(sum("mm"))], ["Volume sur la période", P ? money(+P.vlm) : "–"], me.fees ? ["Frais taker / maker", nf(me.fees.t * 100, 4) + " / " + nf(me.fees.m * 100, 4) + " %"] : null])}</div>
   <a class="ghost" href="https://app.hyperliquid.xyz/portfolio" target="_blank" rel="noopener">Déposer ou retirer sur le site Hyperliquid</a><p class="mut">Ta clé API ne peut ni déposer ni retirer.</p>
   <div id="acct"></div>`;
@@ -705,14 +718,15 @@ function pnlCurve(t) {
   const p = port[t.id]; if (!p?.r) return null;
   const s = p.r.map(x => (x[period]?.pnlHistory || []).map(([a, b]) => [a, +b])).filter(x => x.length > 1); if (!s.length) return null;
   const a = Math.min(...s.map(x => x[0][0])), b = Math.max(...s.map(x => x.at(-1)[0])), n = 80;
-  return Array.from({ length: n + 1 }, (_, i) => { const T = a + (b - a) * i / n; return s.reduce((q, x) => { let v = 0; for (const [k, y] of x) { if (k > T) break; v = y } return q + v }, 0) });
+  const c = Array.from({ length: n + 1 }, (_, i) => { const T = a + (b - a) * i / n; return s.reduce((q, x) => { let v = 0; for (const [k, y] of x) { if (k > T) break; v = y } return q + v }, 0) });
+  c.t = c.map((_, i) => a + (b - a) * i / n); return c;
 }
 function vTrader(t) {
   const { ps, L, S, u } = book(t); loadPort(t);
   const c = pnlCurve(t), P = port[t.id], ms = feed.filter(e => e.id === t.id).slice(0, 40);
   let chart = `<p class="mut">${P?.fail ? "Historique indisponible pour le moment." : P?.load ? "Lecture de l'historique…" : "Pas d'historique sur cette période."}</p>`;
   if (c) {
-    const e = c.at(-1); chart = `<div class="big ${cls(e)}">${sgn(e)}</div>${spark(c, "Évolution du PnL")}`;
+    const e = c.at(-1); chart = `<div class="big ${cls(e)}">${sgn(e)}</div>${spark(c, "Évolution du PnL", c.t)}`;
   }
   return `<a class="txt" href="#traders">Retour aux traders</a><h1>${esc(name(t))}</h1><p class="mut">${short(t.accts[0])}${t.accts.length > 1 ? ` et ${plur(t.accts.length - 1, "compte")} lié${t.accts.length > 2 ? "s" : ""}` : ""}${t.mine ? "" : `, alerte ${t.id === "0x15a4" ? "à chaque mouvement" : "dès " + usd(t.min)}`}</p>
   ${ps.length ? `<div class="ends" style="margin-top:16px"><div class="short"><b>${usd(S)}</b>en short</div><div class="long"><b>${usd(L)}</b>en long</div><div class="${cls(u)}"><b>${sgn(u)}</b>latent</div></div>` : ""}
@@ -729,7 +743,7 @@ const curTrader = () => { const r = route(); return /^t-\d+$/.test(r) && traders
 function render(nav) {
   const r = route(), ae = document.activeElement, typing = ae?.tagName === "INPUT" && $("view").contains(ae) && ae.type !== "checkbox" && ae.type !== "range";
   if (r === "ordre" && last === "ordre" && $("tform")) { paintTrade(nav === true); return stamp() }
-  if (nav !== true && typing && r === last) { if (r === "compte") paintAcct(); return stamp() }   // ne coupe pas une saisie en cours
+  if (nav !== true && (typing || scrubW) && r === last) { if (r === "compte" && !scrubW) paintAcct(); return stamp() }   // ne coupe pas une saisie ou une lecture de courbe en cours
   const t = curTrader(), v = $("view"), y = scrollY;
   if (r === "trades" && (!seen || feed.some(e => e.t > seen))) store.set("seen", seen = Date.now());
   document.body.dataset.r = r;
@@ -933,6 +947,9 @@ $("view").addEventListener("click", e => {
   else return;
   render(true); if (g === "side" && ticket.pct) fromPct();
 });
+$("view").addEventListener("pointerdown", e => { const w = e.target.closest?.(".spw"); if (!w) return; scrubW = w; try { w.setPointerCapture(e.pointerId) } catch {} scrubAt(w, e.clientX) });
+$("view").addEventListener("pointermove", e => { if (scrubW) return scrubAt(scrubW, e.clientX); const w = e.pointerType === "mouse" && e.target.closest?.(".spw"); if (w) { scrubAt(w, e.clientX); w.onpointerleave = () => w.querySelectorAll(".spl,.spd,.spt").forEach(x => x.hidden = true) } });
+for (const ev of ["pointerup", "pointercancel"]) $("view").addEventListener(ev, scrubEnd);
 const FIELD = { size: "size", lpx: "px", trig: "trig", tp: "tp", sl: "sl", s0: "s0", s1: "s1", scn: "n", skew: "skew", tmin: "min", gap: "gap", actp: "act" };
 $("view").addEventListener("input", e => {
   const t = e.target, k = FIELD[t.id];
@@ -977,31 +994,32 @@ async function pushSend(sub) { await fetch("https://ntfy.sh/" + (await pushCfgLo
 async function pushInit() {
   if (!push.can) return;
   try {
-    const reg = await navigator.serviceWorker.register("sw.js"); let sub = await reg.pushManager.getSubscription();
-    const k = sub?.options?.applicationServerKey, want = sub && b64u((await pushCfgLoad()).vapid);
-    if (k && String(new Uint8Array(k)) !== String(want)) { await sub.unsubscribe(); sub = null }   // clé d'envoi remplacée : l'ancien abonnement ne recevrait plus rien
-    push.on = !!sub;
-    if (sub && Date.now() - store.get("pushT", 0) > 6 * 36e5) pushSend(sub).catch(() => {});   // rappel régulier, au cas où la tâche GitHub aurait perdu l'abonnement
+    const reg = await navigator.serviceWorker.register("sw.js"); let sub = await reg.pushManager.getSubscription(); const vapid = (await pushCfgLoad()).vapid;
+    if (sub && store.get("pushK", "") !== vapid) { await sub.unsubscribe(); sub = null; store.set("pushT", 0); push.err = "La clé d'envoi des notifications a changé : réactive-les ici." }   // l'ancien abonnement ne recevrait plus rien
+    push.on = !!sub && store.get("pushT", 0) > 0;
+    if (sub && Date.now() - store.get("pushT", 0) > 6 * 36e5) try { await pushSend(sub); push.on = true; push.err = "" }   // rappel régulier, au cas où la tâche GitHub aurait perdu l'abonnement
+      catch (e) { if (!push.on) push.err = "L'abonnement n'a pas pu être enregistré (" + e.message + "). Touche « Activer les notifications » pour réessayer." }
   } catch {}
   if (route() === "trades") render();
 }
+document.addEventListener("visibilitychange", () => { if (!document.hidden && push.can && Date.now() - store.get("pushT", 0) > 6 * 36e5) pushInit() });
 async function pushToggle() {
   if (push.busy) return; push.busy = true; push.err = ""; let step = "autorisation";
   const ready = () => Promise.race([navigator.serviceWorker.ready, new Promise((_, ko) => setTimeout(() => ko(new Error("délai dépassé")), 1e4))]);
   try {
-    if (push.on) { const cur = await (await ready()).pushManager.getSubscription(); if (cur) await cur.unsubscribe(); push.on = false }
+    if (push.on) { const cur = await (await ready()).pushManager.getSubscription(); if (cur) await cur.unsubscribe(); push.on = false; store.set("pushT", 0) }
     else {
       if (await Notification.requestPermission() !== "granted") throw stop("Les notifications sont refusées pour cette app. Autorise-les dans les réglages du téléphone, puis réessaie.");
       step = "préparation"; const pm = (await ready()).pushManager, cfg = await pushCfgLoad(), opt = { userVisibleOnly: true, applicationServerKey: b64u(cfg.vapid) };
       step = "abonnement Apple"; let sub;
       try { sub = await pm.subscribe(opt) } catch { await (await pm.getSubscription())?.unsubscribe(); await new Promise(r => setTimeout(r, 800)); sub = await pm.subscribe(opt) }   // abonnement resté sur l'ancienne clé : on repart de zéro
-      step = "enregistrement"; await pushSend(sub); push.on = true;
+      step = "enregistrement"; await pushSend(sub); store.set("pushK", cfg.vapid); push.on = true;
     }
   } catch (e) { push.err = e.sent === false ? e.message : `Échec à l'étape « ${step} » : ${e.name}, ${e.message}` }
   push.busy = false; render(true);
 }
 const pushBox = () => !push.can ? `<p class="note">Pour recevoir les alertes en notification, installe l'app sur l'écran d'accueil (Partager, puis « Sur l'écran d'accueil ») et ouvre-la depuis son icône.</p>`
-  : `<p class="note">${push.on ? "Notifications activées sur cet appareil, aux mêmes seuils que ntfy." : "Reçois une notification à chaque nouveau trade, aux mêmes seuils que ntfy."} <button class="txt" id="pushbtn">${push.on ? "Désactiver" : "Activer les notifications"}</button>${push.err ? `<br><span class="short">${esc(push.err)}</span>` : ""}</p>`;
+  : `<p class="note">${push.on ? `Notifications activées sur cet appareil, aux mêmes seuils que ntfy. Abonnement enregistré le ${dhm(store.get("pushT", 0))}.` : "Reçois une notification à chaque nouveau trade, aux mêmes seuils que ntfy."} <button class="txt" id="pushbtn">${push.on ? "Désactiver" : "Activer les notifications"}</button>${push.err ? `<br><span class="short">${esc(push.err)}</span>` : ""}</p>`;
 
 // ---------- verrou Face ID ----------
 // Une passkey de l'iPhone (Face ID, ou le code de l'iPhone en secours) garde l'app. Quand l'iPhone le permet (extension PRF, iOS 18 et suivants),
