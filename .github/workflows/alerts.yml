@@ -17,6 +17,7 @@ on:
 permissions:
   contents: read
   actions: write   # pour lancer l'exécution suivante
+  issues: write    # pour lire et fermer les demandes d'abonnement de l'app
 concurrency:
   group: alertes
   cancel-in-progress: false
@@ -38,6 +39,7 @@ jobs:
       - name: Surveillance, une vérification par minute
         env:
           VAPID_PRIVATE_KEY: ${{ secrets.VAPID_PRIVATE_KEY }}
+          GH_TOKEN: ${{ github.token }}
           TEST: ${{ inputs.test }}
           MINUTES: ${{ inputs.minutes || 55 }}
         run: |

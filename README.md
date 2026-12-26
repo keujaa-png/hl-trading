@@ -37,7 +37,7 @@ Dans Compte, icône des réglages :
 
 ## Notifications
 
-Dans l'onglet Alertes, « Activer les notifications » abonne l'appareil (sur iPhone, l'app doit être installée sur l'écran d'accueil). La tâche GitHub Actions « Alertes traders » tourne en continu (une vérification par minute, par exécutions de 55 minutes qui s'enchaînent), applique les règles de `tools/watch10.py` (les mêmes que pour ntfy) et envoie les notifications avec la clé du secret `VAPID_PRIVATE_KEY`. La clé publique et le nom de la boîte des abonnements sont dans `push.json`.
+Dans l'onglet Alertes, « Activer les notifications » abonne l'appareil (sur iPhone, l'app doit être installée sur l'écran d'accueil). L'app chiffre alors l'abonnement pour la clé d'envoi et ouvre une demande (issue) déjà remplie sur ce dépôt : il reste à toucher « Create ». La tâche n'accepte que les demandes du propriétaire du dépôt, envoie la notification de bienvenue, puis ferme la demande. La tâche GitHub Actions « Alertes traders » tourne en continu (une vérification par minute, par exécutions de 55 minutes qui s'enchaînent), applique les règles de `tools/watch10.py` (les mêmes que pour ntfy) et envoie les notifications avec la clé du secret `VAPID_PRIVATE_KEY`. La clé publique et le nom du dépôt sont dans `push.json`.
 
 ## Fichiers
 
@@ -51,6 +51,6 @@ Dans l'onglet Alertes, « Activer les notifications » abonne l'appareil (sur iP
 
 Les bibliothèques sont incluses dans le dépôt pour ne dépendre d'aucun serveur tiers.
 
-La page n'autorise de connexions que vers api.hyperliquid.xyz et api.hyperliquid-testnet.xyz (HTTPS et WebSocket), raw.githubusercontent.com et ntfy.sh (dépôt de l'abonnement aux notifications).
+La page n'autorise de connexions que vers api.hyperliquid.xyz et api.hyperliquid-testnet.xyz (HTTPS et WebSocket), raw.githubusercontent.com et api.github.com (pour savoir si la demande d'abonnement aux notifications a été traitée).
 
 Après une modification de `app.js`, `hl.js` ou `live.js`, augmente le numéro `?v=` dans `index.html` et en haut de `app.js` : sinon le téléphone peut garder l'ancienne version quelques minutes.

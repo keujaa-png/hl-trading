@@ -986,40 +986,74 @@ $("view").addEventListener("submit", e => {
 });
 
 // ---------- notifications de l'app (Web Push) ----------
-// L'app s'abonne et dépose son abonnement dans une boîte ; la tâche GitHub « Alertes traders » la lit et envoie les notifications.
-let push = { can: "serviceWorker" in navigator && "PushManager" in window && "Notification" in window, on: false, busy: false, err: "" }, pushCfg = null;
+// L'app s'abonne, chiffre son abonnement pour la clé d'envoi (seule la tâche GitHub « Alertes traders » peut le lire) et le remet par une demande
+// (issue) ouverte sur le dépôt avec le compte GitHub du propriétaire : la tâche n'accepte que les siennes. Aucun service tiers.
+let push = { can: "serviceWorker" in navigator && "PushManager" in window && "Notification" in window, on: false, link: "", busy: false, err: "" }, pushCfg = null, pushTm = 0;
 const b64u = s => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
+const ub64 = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 const pushCfgLoad = async () => pushCfg ||= await (await fetch("push.json", { cache: "no-store" })).json();
-async function pushSend(sub) { await fetch("https://ntfy.sh/" + (await pushCfgLoad()).mailbox, { method: "POST", body: JSON.stringify(sub) }).then(r => { if (!r.ok) throw new Error("réponse " + r.status) }); store.set("pushT", Date.now()) }
+const pushTitle = () => "Abonnement notifications " + store.get("pushI", "");
+async function pushSeal(text, vapid) {   // ECDH P-256 avec la clé publique d'envoi, HKDF, AES-GCM : clé éphémère (65 octets), iv (12), chiffré
+  const S = crypto.subtle, eph = await S.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]), epub = new Uint8Array(await S.exportKey("raw", eph.publicKey));
+  const bits = await S.deriveBits({ name: "ECDH", public: await S.importKey("raw", b64u(vapid), { name: "ECDH", namedCurve: "P-256" }, false, []) }, eph.privateKey, 256);
+  const key = await S.deriveKey({ name: "HKDF", hash: "SHA-256", salt: epub, info: new TextEncoder().encode("hl-trading abonnement v1") }, await S.importKey("raw", bits, "HKDF", false, ["deriveKey"]), { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+  const iv = crypto.getRandomValues(new Uint8Array(12)), ct = new Uint8Array(await S.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(text)));
+  const out = new Uint8Array(77 + ct.length); out.set(epub); out.set(iv, 65); out.set(ct, 77); return ub64(out);
+}
+async function pushLink(sub, c) {   // adresse de la demande GitHub déjà remplie
+  const j = sub.toJSON(), id = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(j.endpoint)))].slice(0, 4).map(x => x.toString(16).padStart(2, "0")).join("");
+  if (store.get("pushI", "") !== id) { store.set("pushI", id); store.set("pushT", 0); store.set("pushOk", 0) }
+  const body = "Abonnement chiffré de l'app HL Trading. Touche « Create » sans rien modifier.\n\n" + await pushSeal(JSON.stringify({ endpoint: j.endpoint, keys: j.keys }), c.vapid);
+  return `https://github.com/${c.repo}/issues/new?title=${encodeURIComponent(pushTitle())}&body=${encodeURIComponent(body)}`;
+}
+async function pushCheck(n = 0) {   // la tâche GitHub ferme la demande une fois l'appareil enregistré
+  clearTimeout(pushTm); if (push.on || !push.link || !store.get("pushT", 0)) return;
+  try {
+    const c = await pushCfgLoad(), r = await fetch(`https://api.github.com/repos/${c.repo}/issues?state=all&per_page=30`, { cache: "no-store" });
+    const it = r.ok && (await r.json()).find(x => x.title === pushTitle());
+    if (it && it.state === "closed") {
+      if (it.state_reason === "not_planned") { store.set("pushT", 0); push.err = "L'enregistrement a échoué côté GitHub. Touche « Enregistrer sur GitHub » pour réessayer." }
+      else { store.set("pushOk", Date.now()); push.on = true; push.err = "" }
+      if (route() === "trades") render(true); return;
+    }
+  } catch {}
+  if (n < 9 && !document.hidden) pushTm = setTimeout(() => pushCheck(n + 1), 2e4);
+}
 async function pushInit() {
   if (!push.can) return;
   try {
-    const reg = await navigator.serviceWorker.register("sw.js"); let sub = await reg.pushManager.getSubscription(); const vapid = (await pushCfgLoad()).vapid;
-    if (sub && store.get("pushK", "") !== vapid) { await sub.unsubscribe(); sub = null; store.set("pushT", 0); push.err = "La clé d'envoi des notifications a changé : réactive-les ici." }   // l'ancien abonnement ne recevrait plus rien
-    push.on = !!sub && store.get("pushT", 0) > 0;
-    if (sub && Date.now() - store.get("pushT", 0) > 6 * 36e5) try { await pushSend(sub); push.on = true; push.err = "" }   // rappel régulier, au cas où la tâche GitHub aurait perdu l'abonnement
-      catch (e) { if (!push.on) push.err = "L'abonnement n'a pas pu être enregistré (" + e.message + "). Touche « Activer les notifications » pour réessayer." }
+    const reg = await navigator.serviceWorker.register("sw.js"); let sub = await reg.pushManager.getSubscription(); const c = await pushCfgLoad(), k = sub?.options?.applicationServerKey;
+    if (sub && (k ? ub64(k) : store.get("pushK", "")) !== c.vapid) { await sub.unsubscribe(); sub = null; store.set("pushT", 0); store.set("pushOk", 0); push.err = "La clé d'envoi des notifications a changé : réactive-les ici." }   // l'ancien abonnement ne recevrait plus rien
+    push.link = sub ? await pushLink(sub, c) : ""; push.on = !!sub && store.get("pushOk", 0) > 0;
+    pushCheck();
   } catch {}
   if (route() === "trades") render();
 }
-document.addEventListener("visibilitychange", () => { if (!document.hidden && push.can && Date.now() - store.get("pushT", 0) > 6 * 36e5) pushInit() });
+document.addEventListener("visibilitychange", () => { if (!document.hidden) pushCheck() });
+document.addEventListener("click", e => { if (e.target.closest?.("#pushgh")) { store.set("pushT", Date.now()); push.err = ""; setTimeout(() => { render(true); pushCheck() }, 1500) } }, true);
 async function pushToggle() {
   if (push.busy) return; push.busy = true; push.err = ""; let step = "autorisation";
   const ready = () => Promise.race([navigator.serviceWorker.ready, new Promise((_, ko) => setTimeout(() => ko(new Error("délai dépassé")), 1e4))]);
   try {
-    if (push.on) { const cur = await (await ready()).pushManager.getSubscription(); if (cur) await cur.unsubscribe(); push.on = false; store.set("pushT", 0) }
+    if (push.on || push.link) { const cur = await (await ready()).pushManager.getSubscription(); if (cur) await cur.unsubscribe(); push.on = false; push.link = ""; clearTimeout(pushTm); store.set("pushT", 0); store.set("pushOk", 0) }
     else {
       if (await Notification.requestPermission() !== "granted") throw stop("Les notifications sont refusées pour cette app. Autorise-les dans les réglages du téléphone, puis réessaie.");
-      step = "préparation"; const pm = (await ready()).pushManager, cfg = await pushCfgLoad(), opt = { userVisibleOnly: true, applicationServerKey: b64u(cfg.vapid) };
+      step = "préparation"; const pm = (await ready()).pushManager, c = await pushCfgLoad(), opt = { userVisibleOnly: true, applicationServerKey: b64u(c.vapid) };
       step = "abonnement Apple"; let sub;
       try { sub = await pm.subscribe(opt) } catch { await (await pm.getSubscription())?.unsubscribe(); await new Promise(r => setTimeout(r, 800)); sub = await pm.subscribe(opt) }   // abonnement resté sur l'ancienne clé : on repart de zéro
-      step = "enregistrement"; await pushSend(sub); store.set("pushK", cfg.vapid); push.on = true;
+      step = "chiffrement"; store.set("pushK", c.vapid); push.link = await pushLink(sub, c);
     }
   } catch (e) { push.err = e.sent === false ? e.message : `Échec à l'étape « ${step} » : ${e.name}, ${e.message}` }
   push.busy = false; render(true);
 }
-const pushBox = () => !push.can ? `<p class="note">Pour recevoir les alertes en notification, installe l'app sur l'écran d'accueil (Partager, puis « Sur l'écran d'accueil ») et ouvre-la depuis son icône.</p>`
-  : `<p class="note">${push.on ? `Notifications activées sur cet appareil, aux mêmes seuils que ntfy. Abonnement enregistré le ${dhm(store.get("pushT", 0))}.` : "Reçois une notification à chaque nouveau trade, aux mêmes seuils que ntfy."} <button class="txt" id="pushbtn">${push.on ? "Désactiver" : "Activer les notifications"}</button>${push.err ? `<br><span class="short">${esc(push.err)}</span>` : ""}</p>`;
+const pushBox = () => {
+  if (!push.can) return `<p class="note">Pour recevoir les alertes en notification, installe l'app sur l'écran d'accueil (Partager, puis « Sur l'écran d'accueil ») et ouvre-la depuis son icône.</p>`;
+  const err = push.err ? `<br><span class="short">${esc(push.err)}</span>` : "", sentAt = store.get("pushT", 0);
+  if (push.on) return `<p class="note">Notifications activées sur cet appareil, aux mêmes seuils que ntfy. Appareil enregistré le ${dhm(store.get("pushOk", 0))}. <button class="txt" id="pushbtn">Désactiver</button>${err}</p>`;
+  if (push.link) return `<p class="note">${sentAt ? `Demande ouverte le ${dhm(sentAt)}. Si tu as bien touché « Create » sur GitHub, la notification « Notifications activées » arrive en une à deux minutes et cet écran se met à jour.` : "Dernière étape : enregistre cet iPhone auprès de la tâche d'alertes. Le lien ouvre GitHub avec une demande déjà remplie (connecte-toi si GitHub le demande) : touche « Create » sans rien modifier, puis reviens ici."}
+    <a class="txt" id="pushgh" href="${esc(push.link)}" target="_blank" rel="noopener">${sentAt ? "Rouvrir la demande GitHub" : "Enregistrer sur GitHub"}</a> · <button class="txt" id="pushbtn">Annuler</button>${err}</p>`;
+  return `<p class="note">Reçois une notification à chaque nouveau trade, aux mêmes seuils que ntfy. <button class="txt" id="pushbtn">Activer les notifications</button>${err}</p>`;
+};
 
 // ---------- verrou Face ID ----------
 // Une passkey de l'iPhone (Face ID, ou le code de l'iPhone en secours) garde l'app. Quand l'iPhone le permet (extension PRF, iOS 18 et suivants),
