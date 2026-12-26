@@ -11,6 +11,8 @@ App web personnelle pour iPhone, non officielle et sans lien avec Hyperliquid : 
 
 Ordres : marché, limite (GTC, IOC, post only), stop et take (marché ou limite), stop suiveur, échelonné, TWAP, TP/SL, réduction seule, levier, marge croisée ou isolée, clôture partielle ou totale, inversion, modification et annulation. Chaque envoi passe par un écran de confirmation et expire au bout de 30 secondes.
 
+Ordres en un geste (désactivé par défaut, à activer dans les Réglages avec un à trois montants) : sur l'écran Trade, maintenir Long ou Short une demi-seconde envoie un ordre au marché du montant choisi, sans écran de confirmation, avec le levier déjà réglé sur le marché. Relâcher ou glisser hors du bouton avant la fin n'envoie rien. C'est le seul envoi sans confirmation.
+
 Pas dans l'app : dépôts et retraits (la clé API ne le permet pas), ordres « chase », TWAP avec prix de déclenchement ou prix limite (absents de l'API documentée).
 
 ## Mise en ligne (GitHub Pages)
@@ -38,6 +40,8 @@ Dans Compte, icône des réglages :
 ## Notifications
 
 Dans l'onglet Alertes, « Activer les notifications » abonne l'appareil (sur iPhone, l'app doit être installée sur l'écran d'accueil). L'app chiffre alors l'abonnement pour la clé d'envoi et ouvre une demande (issue) déjà remplie sur ce dépôt : il reste à toucher « Create ». La tâche n'accepte que les demandes du propriétaire du dépôt, envoie la notification de bienvenue, puis ferme la demande. La tâche GitHub Actions « Alertes traders » tourne en continu (une vérification par minute, par exécutions de 55 minutes qui s'enchaînent), applique les règles de `tools/watch10.py` (les mêmes que pour ntfy) et envoie les notifications avec la clé du secret `VAPID_PRIVATE_KEY`. La clé publique et le nom du dépôt sont dans `push.json`.
+
+Vue d'ensemble : l'écran Traders compte les traders long, short et neutres (long ou short quand l'écart entre les longs et les shorts d'un trader dépasse 5 % de leur total et 10 k$). La tâche fait le même compte toutes les 4 minutes environ, sur les traders de `tools/watch10.py`, et envoie « Bascule : majorité long » ou « short » quand la majorité change de camp, avec au moins deux traders d'avance.
 
 ## Fichiers
 

@@ -2,7 +2,8 @@
 # Envoie les alertes des traders suivis en notifications de l'app (Web Push).
 # Les appareils s'inscrivent par une demande (issue) chiffrée ouverte sur le dépôt par son propriétaire : voir read_requests.
 # Les règles sont celles des alertes ntfy : tools/watch10.py, repris tel quel (seuils de 1 à 3 M$ selon le trader, tout mouvement de 0x15a4).
-import base64, hashlib, json, os, re, subprocess, sys, urllib.request
+import ast, base64, hashlib, json, os, re, subprocess, sys, time, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -15,6 +16,7 @@ KEY = os.environ.get("VAPID_PRIVATE_KEY", "").strip()
 REPO = os.environ.get("GITHUB_REPOSITORY") or CFG["repo"]
 API, OWNER, TOKEN = "https://api.github.com/repos/" + REPO, REPO.split("/")[0].lower(), os.environ.get("GH_TOKEN", "")
 TITLE = "Abonnement notifications"
+LINKS = "https://raw.githubusercontent.com/keujaa-png/bybit-spaghetti/main/linked_wallets.json"
 
 os.makedirs(STATE_DIR, exist_ok=True)
 try: st = json.load(open(STATE))
@@ -111,6 +113,44 @@ for issue, s in (read_requests() if ready else []):   # la demande n'est fermée
     close(issue, ok, "Appareil enregistré, notification de bienvenue envoyée." if ok else "La notification de bienvenue n'a pas pu être envoyée à cet appareil : il n'est pas enregistré. Dans l'app : Alertes, « Annuler », puis « Activer les notifications ».")
 if ready and os.environ.get("TEST") == "true": print("Test envoyé à", send("Test", "Les notifications de l'app fonctionnent."), "appareil(s)")
 
+def hl(body):
+    req = urllib.request.Request("https://api.hyperliquid.xyz/info", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as r: return json.load(r)
+
+def traders():   # mêmes comptes que les alertes : la liste de tools/watch10.py et les portefeuilles rattachés
+    tree = ast.parse(open(os.path.join(ROOT, "tools", "watch10.py"), encoding="utf-8").read())
+    out = {lab: [m.lower()] + [s.lower() for s in subs] for lab, m, subs in next(ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "ACCOUNTS")}
+    with urllib.request.urlopen(LINKS, timeout=20) as r: links = json.load(r).get("liens", [])
+    for l in links:
+        a = str(l.get("adresse", "")).lower()
+        if l.get("trader") in out and re.fullmatch("0x[0-9a-f]{40}", a) and a not in out[l["trader"]]: out[l["trader"]].append(a)
+    return out
+
+def direction(L, S):   # même règle que l'app : long ou short si l'écart dépasse 5 % du total (et 10 k$), neutre sinon
+    g, n = L + S, L - S
+    return 0 if g < 1e4 or abs(n) < max(1e4, .05 * g) else (1 if n > 0 else -1)
+
+def majority():   # compte les traders long et short, toutes les 4 minutes environ, et prévient quand la majorité change de camp
+    if time.time() - st.get("maj_t", 0) < 230: return
+    try:
+        tr = traders(); jobs = [(lab, a, d) for lab, accts in tr.items() for a in accts for d in ("", "xyz")]
+        with ThreadPoolExecutor(6) as ex: res = list(ex.map(lambda j: hl({"type": "clearinghouseState", "user": j[1], **({"dex": j[2]} if j[2] else {})}), jobs))
+        tot = {lab: [0.0, 0.0] for lab in tr}
+        for (lab, _, _), r in zip(jobs, res):
+            for p in r["assetPositions"]: tot[lab][0 if float(p["position"]["szi"]) > 0 else 1] += float(p["position"]["positionValue"])
+    except Exception as e:
+        print("Vue d'ensemble : lecture incomplète (%s), nouvel essai au prochain passage." % type(e).__name__); return
+    st["maj_t"] = time.time()
+    d = [direction(L, S) for L, S in tot.values()]; L, S = d.count(1), d.count(-1); N = len(d) - L - S
+    side = "long" if L >= S + 2 else "short" if S >= L + 2 else None   # il faut deux traders d'avance pour changer de camp : pas d'aller-retour à égalité
+    prev = st.get("maj")
+    print("Vue d'ensemble : %d long, %d short, %d neutres - majorité %s" % (L, S, N, side or ("inchangée (%s)" % prev["side"] if prev else "indécise")))
+    if side and prev and prev["side"] != side:
+        n = send("Bascule : majorité %s" % side, "%d traders long, %d short, %d neutres. Avant : %d long, %d short." % (L, S, N, prev["L"], prev["S"])) if ready and subs else 0
+        print("Bascule de la majorité vers", side, "- notification envoyée à", n, "appareil(s)")
+    if side: st["maj"] = {"side": side, "L": L, "S": S, "N": N}
+
+majority()
 lines = [l for l in watch() if hashlib.sha256(l.encode()).hexdigest()[:16] not in sent]
 print("Alertes :", len(lines), "- appareils abonnés :", len(subs))
 if ready and subs:
@@ -120,4 +160,4 @@ if ready and subs:
         send(title, rest[:1].upper() + rest[1:])
     if len(lines) > 8: send("Traders suivis", "%d autres mouvements. Ouvre l'app pour les voir." % (len(lines) - 8))
 sent += [hashlib.sha256(l.encode()).hexdigest()[:16] for l in lines]
-json.dump({"subs": subs, "gone": gone[-50:], "sent": sent[-400:]}, open(STATE, "w"))
+json.dump({"subs": subs, "gone": gone[-50:], "sent": sent[-400:], "maj": st.get("maj"), "maj_t": st.get("maj_t", 0)}, open(STATE, "w"))

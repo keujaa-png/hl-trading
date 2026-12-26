@@ -350,6 +350,7 @@ function marks() {   // entrée, liquidation et ordres en attente, dessinés sur
 // ---------- ticket d'ordre ----------
 const TYPES = { market: "Marché", limit: "Limite", smkt: "Stop marché", slim: "Stop limite", tmkt: "Take marché", tlim: "Take limite", trail: "Stop suiveur", scale: "Échelonné", twap: "TWAP" };
 const HELP = { smkt: "Ordre au marché quand le prix atteint le déclenchement, contre toi.", slim: "Ordre limite placé quand le prix atteint le déclenchement, contre toi.", tmkt: "Ordre au marché quand le prix atteint le déclenchement, en ta faveur.", tlim: "Ordre limite placé quand le prix atteint le déclenchement, en ta faveur.", trail: "Stop au marché qui suit le prix et se déclenche quand il se retourne de l'écart choisi.", scale: "Plusieurs ordres limite répartis entre deux prix.", twap: "Gros ordre découpé en petits ordres au marché, à intervalles réguliers." };
+let quick = { on: false, amts: [], sel: 0, ...store.get("quick", {}) }, qHold = null, qBusy = false, qT = 0, qMsg = { text: "", ok: true };   // ordres en un geste
 let ticket = { coin: store.get("coin", "BTC"), side: 1, type: "market", unit: store.get("unit", "usd"), size: "", pct: 0, px: "", trig: "", lev: "", cross: true, ro: false, tpsl: false, tp: "", sl: "", tif: "Gtc", s0: "", s1: "", n: "5", skew: "1", min: "30", rnd: false, gap: "1", act: "", src: "" }, pickQ = "", pickCat = "tous", pickSort = "vol";
 async function selectCoin(c) {
   if (c !== ticket.coin) { Object.assign(ticket, { coin: c, px: "", trig: "", tp: "", sl: "", s0: "", s1: "", lev: "", size: "", pct: 0, act: "" }); aad = null; grp = 0; book2 = { coin: "", b: [], a: [], t: 0 }; tape = { coin: "", l: [] }; store.set("coin", c) }
@@ -421,7 +422,7 @@ async function setLev(m, lev, cross) {
 }
 async function sendOrder(o) {
   const m = o.m;
-  if (!o.ro && !m.spot && !(aad && aad.coin === m.name && aad.lev === o.lev && aad.cross === o.cross)) {
+  if (!o.ro && !o.keepLev && !m.spot && !(aad && aad.coin === m.name && aad.lev === o.lev && aad.cross === o.cross)) {
     let r; try { r = await setLev(m, o.lev, o.cross) } catch { throw stop("Hyperliquid ne répond pas : l'ordre n'a pas été envoyé.") }
     if (r.status !== "ok") throw stop("Levier refusé, ordre non envoyé : " + (typeof r.response === "string" ? r.response : JSON.stringify(r.response)));
   }
@@ -489,10 +490,10 @@ const posCard = (p, more = "", acct = "") => `<div class="row"><div class="l1"><
 // --- écran Trade ---
 let ptab = "chart", atab = "pos";
 const ICO = { down: '<svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>', star: '<svg viewBox="0 0 24 24"><path d="M12 3.6l2.6 5.3 5.8.8-4.2 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.2-4.1 5.8-.8z"/></svg>', gear: '<svg viewBox="0 0 24 24"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.6"/><circle cx="8" cy="17" r="2.6"/></svg>', big: '<svg viewBox="0 0 24 24"><path d="M12 4v16M8 8l4-4 4 4M8 16l4 4 4-4"/></svg>' };
-const vTrade = () => `<div id="thead"></div><div id="ppanel"></div><div class="tgrid"><div id="tform"></div><div id="tbook"></div></div><div id="acct"></div>`;
+const vTrade = () => `<div id="thead"></div><div id="tquick"></div><div id="ppanel"></div><div class="tgrid"><div id="tform"></div><div id="tbook"></div></div><div id="acct"></div>`;
 function paintTrade(all) {
   const f = $("tform"), typing = f.contains(document.activeElement) && document.activeElement.tagName === "INPUT";
-  paintHeadBox(); paintPanel(); if (all || !typing) f.innerHTML = vForm(); paintBook(); paintTape(); paintAcct(); calc();
+  paintHeadBox(); paintQuick(); paintPanel(); if (all || !typing) f.innerHTML = vForm(); paintBook(); paintTape(); paintAcct(); calc();
 }
 function paintHeadBox() {
   const m = market(ticket.coin), e = $("thead"); if (!e) return;
@@ -536,6 +537,30 @@ function paintTape() { const e = $("tape"), m = market(ticket.coin); if (e && m)
 
 const fld = (id, label, v, ph = "", end = "") => `<div class="f"><label for="${id}">${label}</label><input id="${id}" inputmode="decimal" value="${esc(v)}" placeholder="${esc(ph)}" autocomplete="off">${end}</div>`;
 const chk = (id, label, on) => `<label class="chk"><input type="checkbox" id="${id}"${on ? " checked" : ""}>${label}</label>`;
+// --- ordres en un geste : un appui maintenu sur Long ou Short envoie un ordre au marché du montant choisi, sans écran de vérification ---
+const HOLD = 600, qAmt = () => quick.amts[Math.min(quick.sel, quick.amts.length - 1)];
+function vQuick() {
+  const m = market(ticket.coin); if (!quick.on || !key || !quick.amts.length || !m || m.spot || m.off) return "";
+  const a = qAmt(), lev = aad?.coin === m.name ? `Levier ${aad.lev}x ${aad.cross ? "croisé" : "isolé"}` : "Levier déjà réglé sur ce marché";
+  return `<div class="qk">${quick.amts.length > 1 ? seg("qamt", String(Math.min(quick.sel, quick.amts.length - 1)), quick.amts.map((x, i) => [String(i), usd(x)])) : ""}
+  <div class="two"><button class="act long qb" data-q="1"><i></i><span>Long ${usd(a)}</span></button><button class="act short qb" data-q="-1"><i></i><span>Short ${usd(a)}</span></button></div>
+  <p class="mut">Maintiens appuyé : ordre au marché sur ${esc(coin(m.name))}, envoyé sans vérification. ${lev}, glissement max. ${slipTxt()}${cfg.testnet ? ", testnet" : ""}.</p>
+  <p class="qr ${qMsg.ok ? "long" : "short"}" id="qres" role="status"${qMsg.text ? "" : " hidden"}>${esc(qMsg.text)}</p></div>`;
+}
+function paintQuick() { const e = $("tquick"); if (!e || qHold) return; const h = vQuick(); if (e._h !== h) { e.innerHTML = h; e._h = h } }
+function qSay(text, ok) { qMsg = { text, ok }; paintQuick() }
+function qStop(hint) { if (!qHold) return; clearTimeout(qHold.tm); qHold.b.classList.remove("hold"); qHold = null; if (hint) qSay("Rien n'a été envoyé. Maintiens le bouton appuyé jusqu'au bout pour envoyer.", false) }
+async function qFire() {
+  const dir = +qHold.b.dataset.q, c = qHold.coin; qStop();
+  const m = market(ticket.coin), a = qAmt(); if (!m || m.name !== c || m.spot || !key || !quick.on || !(a > 0) || busy || qBusy || locked) return;
+  qBusy = true; qSay("Envoi…", true); let res;
+  try {
+    if (!(m.mid > 0)) await freshMid(m);
+    const sz = roundSz(a / m.mid, m.d); if (!(sz > 0)) throw stop("Montant trop petit pour ce marché : rien n'a été envoyé.");
+    res = explain(await sendOrder({ m, buy: dir > 0, type: "market", sz, ro: false, keepLev: true }));
+  } catch (e) { res = { ok: false, text: e.sent === false ? e.message : "Pas de réponse d'Hyperliquid. L'ordre est peut-être passé : vérifie tes positions avant de recommencer." } }
+  qBusy = false; qT = Date.now(); qSay(`${dir > 0 ? "Long" : "Short"} ${usd(a)} ${coin(m.name)}. ${res.text}`, res.ok); if (!res.ok) aad = null; loadMe(true); loadAad();
+}
 function vForm() {
   const m = market(ticket.coin), t = ticket; if (!m) return ""; const pro = !["market", "limit"].includes(t.type), buy = t.side > 0, midb = '<button class="mb" data-fill="mid">Mid</button>';
   return `${m.spot ? "" : `<div class="two"><button class="chip" id="levb">${m.iso || !t.cross ? "Isolée" : "Croisée"}</button><button class="chip" id="levb2">${levOf(m)}x</button></div>`}
@@ -639,6 +664,9 @@ function vSettings() {
   <h2>Verrou Face ID</h2>${lock ? `<p>Verrou actif. ${lock.enc ? "Ta clé API est chiffrée : elle ne se lit qu'après Face ID." : "Cet iPhone ne permet pas de chiffrer la clé : le verrou bloque l'écran, la clé reste enregistrée telle quelle."} L'app se verrouille à chaque ouverture et après 2 minutes en arrière-plan.</p><button class="txt short" id="lockb">Retirer le verrou</button>`
   : `<p class="mut">Face ID à chaque ouverture, et clé API chiffrée sur ce téléphone quand l'iPhone le permet. L'iPhone te proposera d'enregistrer une clé d'accès (passkey) : accepte.</p><button class="act" id="lockb">Activer le verrou Face ID</button>`}${lockErr ? `<p class="short">${esc(lockErr)}</p>` : ""}
   <h2>Glissement maximal des ordres au marché</h2>${seg("slip", String(cfg.slip), [["0.5", "0,5 %"], ["1", "1 %"], ["2", "2 %"], ["5", "5 %"]])}
+  <h2>Ordres en un geste</h2><p class="mut">Pour réagir à une news : sur l'écran Trade, deux boutons Long et Short envoient un ordre au marché du montant choisi dès que tu les maintiens appuyés une demi-seconde, sans écran de vérification. Le levier est celui déjà réglé sur le marché, le glissement est le maximum ci-dessus. Relâcher avant la fin n'envoie rien.</p>
+  <form id="setquick"><input id="qamts" value="${esc(quick.amts.map(x => x >= 1e6 && x % 1e5 === 0 ? x / 1e6 + "M" : x >= 1e3 && x % 1e3 === 0 ? x / 1e3 + "k" : x).join(" "))}" placeholder="Montants en $, jusqu'à 3 : 100k 500k 2M" aria-label="Montants des ordres en un geste" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off"><p class="short" id="qerr" role="alert" hidden></p><button class="ghost">Enregistrer les montants</button></form>
+  ${seg("quick", quick.on ? "1" : "0", [["0", "Désactivé"], ["1", "Activé"]])}
   <h2>Réseau</h2><p class="mut">Le testnet utilise de l'argent fictif.</p>${seg("net", cfg.testnet ? "test" : "main", [["main", "Mainnet"], ["test", "Testnet"]])}
   <p class="mut" style="margin-top:28px">App personnelle non officielle, sans lien avec Hyperliquid. Graphiques : TradingView Lightweight Charts.</p>`;
 }
@@ -662,15 +690,25 @@ async function openPicker() {
 }
 
 const tv = v => seg("tv", v, [["traders", "Par trader"], ["marches", "Par marché"]]);
+// sens net d'un trader : long ou short si l'écart entre ses longs et ses shorts dépasse 5 % du total (et 10 k$), neutre sinon. Même règle que la tâche d'alertes.
+const dirOf = x => { const g = x.L + x.S, n = x.L - x.S; return g < 1e4 || Math.abs(n) < Math.max(1e4, .05 * g) ? 0 : Math.sign(n) };
+function byMarket() {   // position nette de chaque trader sur chaque marché, au-dessus de 10 k$
+  const by = {};
+  for (const b of traders.map(book)) { const c = {}; for (const p of b.ps) c[p.c] = (c[p.c] || 0) + (p.sz > 0 ? p.v : -p.v); for (const [k, v] of Object.entries(c)) if (Math.abs(v) >= 1e4) { const o = by[k] ||= { L: 0, S: 0, nl: 0, ns: 0 }; v > 0 ? (o.L += v, o.nl++) : (o.S -= v, o.ns++) } }
+  return Object.entries(by).sort((x, y) => y[1].L + y[1].S - x[1].L - x[1].S);
+}
 function vTraders() {
   const b = traders.map(book), L = b.reduce((s, x) => s + x.L, 0), S = b.reduce((s, x) => s + x.S, 0), T = L + S;
   if (!T) return `<h1>Traders suivis</h1><p class="empty">${posT ? "Aucune position ouverte chez les traders suivis." : "Lecture des positions en cours…"}</p>`;
   const max = Math.max(...b.map(x => Math.max(x.L, x.S)));
   b.sort({ taille: (x, y) => y.L + y.S - x.L - x.S, pnl: (x, y) => y.u - x.u, rang: () => 0 }[sort]);
-  const pc = Math.round(100 * Math.max(L, S) / T);
+  const pc = Math.round(100 * Math.max(L, S) / T), d = b.map(dirOf), nl = d.filter(x => x > 0).length, ns = d.filter(x => x < 0).length, nn = d.length - nl - ns;
+  const cnt = [[ns, "short"], [nl, "long"]].sort((x, y) => y[0] - x[0]).map(([n, w]) => `<b class="${w}">${n} ${w}</b>`).join(" · ") + (nn ? ` · ${plur(nn, "neutre")} ou sans position` : "");
+  const top = byMarket().slice(0, 3).map(([c, o]) => `${esc(coin(c))} : ${[o.ns ? `<span class="short">${o.ns} short</span>` : "", o.nl ? `<span class="long">${o.nl} long</span>` : ""].filter(Boolean).join(", ")}`).join(" · ");
   return `<h1>${Math.abs(L - S) / T < .04 ? "Tes traders sont partagés entre long et short" : `Tes traders sont à ${pc} % ${L > S ? "long" : "short"}`}</h1>
   <div class="split" aria-hidden="true"><i class="s" style="width:${100 * S / T}%"></i><i class="l" style="width:${100 * L / T}%"></i></div>
   <div class="ends"><div class="short"><b>${usd(S)}</b>en short</div><div class="long"><b>${usd(L)}</b>en long</div></div>
+  <p class="cnt">Sur ${plur(d.length, "trader")} : ${cnt}</p>${top ? `<p class="mut">${top}. Le détail est dans « Par marché ».</p>` : ""}
   ${tv("traders")}${seg("sort", sort, [["taille", "Taille"], ["pnl", "PnL latent"], ["rang", "Classement"]])}
   ${b.map(({ t, ps, L, S, u }) => `<a class="row" href="#t-${traders.indexOf(t)}"><div class="l1"><b>${esc(name(t))}</b><span>${ps.length ? usd(L + S) : ""}</span></div>
   ${ps.length ? `<div class="fly" aria-hidden="true"><i class="s" style="width:${S ? `max(2px,${100 * S / max}%)` : 0}"></i><i class="l" style="width:${L ? `max(2px,${100 * L / max}%)` : 0};grid-column:2"></i></div>
@@ -698,9 +736,7 @@ function vTrades() {
   ${partial.size ? `<p class="mut">Un trader passe trop d'ordres pour être lu en entier : ses trades peuvent être incomplets.</p>` : ""}`;
 }
 function vMarkets() {
-  const by = {};
-  for (const b of traders.map(book)) { const c = {}; for (const p of b.ps) c[p.c] = (c[p.c] || 0) + (p.sz > 0 ? p.v : -p.v); for (const [k, v] of Object.entries(c)) if (Math.abs(v) >= 1e4) { const o = by[k] ||= { L: 0, S: 0, nl: 0, ns: 0 }; v > 0 ? (o.L += v, o.nl++) : (o.S -= v, o.ns++) } }
-  const l = Object.entries(by).sort((x, y) => y[1].L + y[1].S - x[1].L - x[1].S).slice(0, 40);
+  const l = byMarket().slice(0, 40);
   if (!l.length) return `<h1>Marchés</h1>${tv("marches")}<p class="empty">${posT ? "Aucune position ouverte." : "Lecture des positions en cours…"}</p>`;
   const max = Math.max(...l.map(([, o]) => Math.max(o.L, o.S))), [c, o] = l[0];
   return `<h1>${esc(coin(c))} : ${plur(o.ns, "trader")} short, ${o.nl} long</h1><p class="mut">Position nette de chaque trader, au-dessus de 10 k$</p>${tv("marches")}
@@ -745,10 +781,12 @@ function render(nav) {
   if (r === "ordre" && last === "ordre" && $("tform")) { paintTrade(nav === true); return stamp() }
   if (nav !== true && (typing || scrubW) && r === last) { if (r === "compte" && !scrubW) paintAcct(); return stamp() }   // ne coupe pas une saisie ou une lecture de courbe en cours
   const t = curTrader(), v = $("view"), y = scrollY;
+  const keep = r === last && nav !== true ? [...v.querySelectorAll("p[role=alert]:not([hidden]), input[id]:not([type=checkbox]):not([type=range])")].map(e => [e.id, e.tagName === "INPUT" ? e.value : e.textContent]) : [];   // un rafraîchissement de fond n'efface ni un message d'erreur ni un champ rempli
   if (r === "trades" && (!seen || feed.some(e => e.t > seen))) store.set("seen", seen = Date.now());
   document.body.dataset.r = r;
   v.innerHTML = t ? vTrader(t) : r === "compte" ? vAccount() : r === "reglages" ? vSettings() : r === "ordre" ? vTrade() : r === "choix" ? vPicker() : r === "trades" ? vTrades() : r === "marches" ? vMarkets() : vTraders();
   if (r === "ordre") paintTrade(true); else if (r === "compte") paintAcct();
+  for (const [id, x] of keep) { const e = id && $(id); if (e?.tagName === "INPUT") e.value = x; else if (e) { e.hidden = false; e.textContent = x } }
   if (r !== last) { scroll[last] = y; scrollTo(0, t || r === "choix" || r === "reglages" ? 0 : scroll[r] || 0); last = r } else scrollTo(0, y);
   const tab = r === "reglages" ? "compte" : ["compte", "trades", "ordre", "choix"].includes(r) ? r : "traders";
   document.querySelectorAll("nav a").forEach(a => a.getAttribute("href") === "#" + tab ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
@@ -943,6 +981,12 @@ $("view").addEventListener("click", e => {
   else if (g === "tv") return go(v);
   else if (g === "side") ticket.side = +v; else if (g === "otype") ticket.type = v;
   else if (g === "slip") { cfg.slip = +v; store.set("cfg", cfg) }
+  else if (g === "qamt") { quick.sel = +v; qMsg = { text: "", ok: true }; store.set("quick", quick) }
+  else if (g === "quick") {
+    if (v === "0") { quick.on = false; store.set("quick", quick) }
+    else if (!quick.on) { const e = $("qerr"), bad = !quick.amts.length ? "Enregistre d'abord au moins un montant." : !key ? "Ajoute d'abord ta clé API." : ""; e.hidden = !bad; e.textContent = bad; if (bad) return;
+      return sheet({ title: "Activer les ordres en un geste ?", html: `<p>Sur l'écran Trade, maintenir Long ou Short une demi-seconde enverra aussitôt un ordre au marché de ${quick.amts.map(usd).join(", ")}${quick.amts.length > 1 ? " (au choix)" : ""}, avec de l'argent réel hors testnet, sans écran de vérification.</p><p class="mut">Tous les autres ordres gardent leur écran de vérification.</p>`, label: "Activer", local: true, go: () => { quick.on = true; store.set("quick", quick); render(true) } }) }
+  }
   else if (g === "net") { if ((v === "test") === cfg.testnet) return; cfg.testnet = v === "test"; store.set("cfg", cfg); resetMe(); feeds(); loadMe(true) }
   else return;
   render(true); if (g === "side" && ticket.pct) fromPct();
@@ -950,6 +994,16 @@ $("view").addEventListener("click", e => {
 $("view").addEventListener("pointerdown", e => { const w = e.target.closest?.(".spw"); if (!w) return; scrubW = w; try { w.setPointerCapture(e.pointerId) } catch {} scrubAt(w, e.clientX) });
 $("view").addEventListener("pointermove", e => { if (scrubW) return scrubAt(scrubW, e.clientX); const w = e.pointerType === "mouse" && e.target.closest?.(".spw"); if (w) { scrubAt(w, e.clientX); w.onpointerleave = () => w.querySelectorAll(".spl,.spd,.spt").forEach(x => x.hidden = true) } });
 for (const ev of ["pointerup", "pointercancel"]) $("view").addEventListener(ev, scrubEnd);
+// appui maintenu des ordres en un geste : glisser hors du bouton ou relâcher avant la fin annule
+$("view").addEventListener("pointerdown", e => {
+  const b = e.target.closest?.(".qb"); if (!b || qHold) return; e.preventDefault();
+  if (qBusy || busy || Date.now() - qT < 1500) return;
+  qHold = { b, id: e.pointerId, coin: ticket.coin, tm: setTimeout(qFire, HOLD) }; b.classList.add("hold"); try { b.setPointerCapture(e.pointerId) } catch {}
+});
+$("view").addEventListener("pointermove", e => { if (!qHold || e.pointerId !== qHold.id) return; const r = qHold.b.getBoundingClientRect(); if (e.clientX < r.left - 16 || e.clientX > r.right + 16 || e.clientY < r.top - 16 || e.clientY > r.bottom + 16) qStop(true) });
+for (const ev of ["pointerup", "pointercancel"]) $("view").addEventListener(ev, e => { if (qHold && e.pointerId === qHold.id) qStop(true) });
+addEventListener("blur", () => qStop()); document.addEventListener("visibilitychange", () => { if (document.hidden) qStop() });
+$("view").addEventListener("contextmenu", e => { if (e.target.closest?.(".qb")) e.preventDefault() });
 const FIELD = { size: "size", lpx: "px", trig: "trig", tp: "tp", sl: "sl", s0: "s0", s1: "s1", scn: "n", skew: "skew", tmin: "min", gap: "gap", actp: "act" };
 $("view").addEventListener("input", e => {
   const t = e.target, k = FIELD[t.id];
@@ -976,6 +1030,12 @@ $("view").addEventListener("submit", e => {
     if (!validKey(k)) return say("keyerr", `Cette clé n'est pas valide : il faut 64 caractères hexadécimaux (0 à 9, a à f), avec ou sans 0x. Reçu : ${k.replace(/^0x/, "").length} caractères.`);
     const a = addressOf(k); if (a === cfg.addr) return say("keyerr", "C'est la clé de ton wallet principal. Ne l'enregistre pas ici : crée une clé API sur app.hyperliquid.xyz/API.");
     saveKey(k.startsWith("0x") ? k : "0x" + k); softT = 0; $("apikey").value = ""; document.activeElement.blur(); render(true); return loadMe(true);
+  }
+  if (f === "setquick") {
+    const tok = $("qamts").value.trim().split(/[\s;]+/).filter(Boolean), amts = tok.map(x => { const k = /^(\d+(?:[.,]\d+)?)([kKmM]?)$/.exec(x); return k ? Math.round(parseFloat(k[1].replace(",", ".")) * ({ k: 1e3, m: 1e6 }[k[2].toLowerCase()] || 1)) : NaN });
+    const bad = tok.length > 3 ? "Trois montants au plus." : amts.some(x => !(x >= 10 && x <= 1e9)) ? "Écris chaque montant sans espace, en dollars : 250000, 250k ou 2M (de 10 $ à 1 Md$)." : "";
+    say("qerr", bad); if (bad) return;
+    quick.amts = [...new Set(amts)]; quick.sel = 0; if (!quick.amts.length) quick.on = false; store.set("quick", quick); document.activeElement.blur(); toast(quick.amts.length ? "Montants enregistrés : " + quick.amts.map(usd).join(", ") : "Montants effacés, ordres en un geste désactivés"); return render(true);
   }
   if (f !== "add") return;
   const a = $("addr").value.trim().toLowerCase(), bad = !/^0x[0-9a-f]{40}$/.test(a) ? "Cette adresse n'est pas valide : 0x suivi de 40 caractères." : traders.some(t => t.accts.includes(a)) ? "Ce compte est déjà suivi." : "";
