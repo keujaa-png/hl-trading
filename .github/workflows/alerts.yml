@@ -1,22 +1,29 @@
 name: Alertes traders
+# Surveillance en continu : chaque exécution vérifie les traders toutes les minutes pendant 55 minutes, puis lance la suivante.
+# Le déclenchement horaire ne sert que de filet de sécurité si la chaîne s'interrompt (GitHub le retarde souvent de plusieurs heures).
 on:
   schedule:
-    - cron: "3-58/5 * * * *"
+    - cron: "7,37 * * * *"
   workflow_dispatch:
     inputs:
       test:
         description: Envoyer une notification de test
         type: boolean
         default: false
+      minutes:
+        description: Durée de la surveillance, en minutes
+        type: number
+        default: 55
 permissions:
   contents: read
+  actions: write   # pour lancer l'exécution suivante
 concurrency:
   group: alertes
   cancel-in-progress: false
 jobs:
   alertes:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
@@ -28,7 +35,23 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -q pywebpush==2.0.3
-      - run: python tools/alerts.py
+      - name: Surveillance, une vérification par minute
         env:
           VAPID_PRIVATE_KEY: ${{ secrets.VAPID_PRIVATE_KEY }}
           TEST: ${{ inputs.test }}
+          MINUTES: ${{ inputs.minutes || 55 }}
+        run: |
+          fin=$(( $(date +%s) + MINUTES * 60 ))
+          python tools/alerts.py          # un échec au premier passage (clé absente ou fausse) arrête tout
+          export TEST=false
+          while [ $(( $(date +%s) + 60 )) -lt $fin ]; do
+            sleep $(( 60 - $(date +%s) % 60 ))
+            python tools/alerts.py || echo "Passage en erreur, nouvel essai dans une minute."
+          done
+      - name: Lance l'exécution suivante
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          attente=$(gh run list --workflow alerts.yml --limit 20 --json status --jq '[.[] | select(.status == "queued" or .status == "pending" or .status == "waiting" or .status == "requested")] | length')
+          if [ "$attente" -gt 0 ]; then echo "Une exécution attend déjà."; else gh workflow run alerts.yml --ref main; fi
