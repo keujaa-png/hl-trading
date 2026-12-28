@@ -1,0 +1,24 @@
+name: Statistiques traders
+# Une fois par jour : relit les exécutions publiques des traders suivis, calcule leur win rate et le publie dans une demande (issue) que l'app lit.
+on:
+  schedule:
+    - cron: "23 21 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write   # pour publier le résultat
+concurrency:
+  group: statistiques
+  cancel-in-progress: false
+jobs:
+  statistiques:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python tools/stats.py
+        env:
+          GH_TOKEN: ${{ github.token }}
