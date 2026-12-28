@@ -726,23 +726,30 @@ function vTraders() {
   <h2>Ajouter un trader</h2><form id="add"><input id="addr" placeholder="Adresse 0x…" aria-label="Adresse Hyperliquid" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off"><input id="nick" placeholder="Nom (facultatif)" aria-label="Nom du trader" autocomplete="off"><p class="short" id="adderr" role="alert" hidden></p><button class="act">Suivre ce trader</button></form>
   <p class="mut">Les ajouts restent sur ce téléphone et ne déclenchent pas d'alerte ntfy.</p>`;
 }
+// La position d'une alerte est-elle encore ouverte ? true, false, ou null tant qu'on ne le sait pas (positions pas lues, ou lues avant le trade).
+function stillOpen(e) {
+  const d = dexOf(e.c); if (!posT || posT < e.t || !((e.a + "|" + (d === "spot" ? "" : d)) in pos)) return null;
+  return (pos[e.a + "|" + (d === "spot" ? "" : d)] || []).some(p => p.c === e.c && Math.sign(p.sz) === e.d);
+}
+const liveFeed = () => feed.filter(e => stillOpen(e) !== false);   // l'écran Alertes ne garde pas les positions refermées depuis
 function tradeRow(e, who = true) {
   const t = traders.find(t => t.id === e.id); if (!t) return "";
-  const p = book(t).ps.find(p => p.a === e.a && p.c === e.c), open = p && Math.sign(p.sz) === e.d;
+  const p = book(t).ps.find(p => p.a === e.a && p.c === e.c), open = stillOpen(e);
   const what = `${e.f ? "Retourne en" : "Nouveau"} <span class="${cls(e.d)}">${side(e.d)}</span> ${esc(coin(e.c))}`;
   return `<${who ? `a href="#t-${traders.indexOf(t)}"` : "div"} class="row"><div class="l1"><b>${e.t > newSince && newSince ? '<i class="dot" title="Nouveau"></i>' : ""}${who ? esc(name(t)) : what}</b><span>${usd(e.n)}</span></div>
   ${who ? `<div>${what}</div>` : ""}
-  <div class="l2"><span>${who ? hm(e.t) : dhm(e.t)}, vers ${px(e.p)}</span><span>${!posT ? "" : open ? "encore ouverte, " + usd(p.v) : "refermée depuis"}</span></div></${who ? "a" : "div"}>`;
+  <div class="l2"><span>${who ? hm(e.t) : dhm(e.t)}, vers ${px(e.p)}</span><span>${open == null ? "" : open && p ? "encore ouverte, " + usd(p.v) : open ? "encore ouverte" : "refermée depuis"}</span></div></${who ? "a" : "div"}>`;
 }
 function vTrades() {
-  const total = traders.flatMap(t => t.accts).length, load = fillsReady < total && !fillsT, l = feed.filter(e => traders.some(t => t.id === e.id)), n = l.filter(e => e.t > Date.now() - DAY).length;
+  const total = traders.flatMap(t => t.accts).length, load = fillsReady < total && !fillsT, all = feed.filter(e => traders.some(t => t.id === e.id)), l = all.filter(e => stillOpen(e) !== false), gone = all.length - l.length, n = l.filter(e => e.t > Date.now() - DAY).length;
   let d = "";
   const rows = l.map(e => { const x = new Date(e.t).toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long" }), h = x !== d ? `<p class="day">${x[0].toUpperCase() + x.slice(1)}</p>` : ""; d = x; return h + tradeRow(e) }).join("");
   return `<h1>${n ? `${n} ${n > 1 ? "nouveaux trades" : "nouveau trade"} en 24 h` : load ? "Nouveaux trades" : "Aucun nouveau trade en 24 h"}</h1>
-  <p class="mut">Positions ouvertes ou retournées à 1 M$ et plus chez les traders suivis. Les réductions et les clôtures ne sont pas listées.</p>
+  <p class="mut">Positions ouvertes ou retournées à 1 M$ et plus chez les traders suivis, encore ouvertes aujourd'hui. Les réductions et les clôtures ne sont pas listées.</p>
   ${pushBox()}
   ${load ? `<p class="mut">Lecture des ordres : ${fillsReady} comptes sur ${total}</p>` : ""}
   ${rows || (load ? "" : `<p class="empty">Rien pour l'instant. Les nouveaux trades s'ajoutent ici au fil des jours.</p>`)}
+  ${gone ? `<p class="mut">${gone > 1 ? `${gone} alertes retirées : leurs positions ont été refermées depuis.` : "1 alerte retirée : sa position a été refermée depuis."} Elles restent sur la fiche du trader.</p>` : ""}
   ${partial.size ? `<p class="mut">Un trader passe trop d'ordres pour être lu en entier : ses trades peuvent être incomplets.</p>` : ""}`;
 }
 function vMarkets() {
@@ -839,7 +846,7 @@ function render(nav) {
   if (r !== last) { scroll[last] = y; scrollTo(0, t || r === "choix" || r === "reglages" ? 0 : scroll[r] || 0); last = r } else scrollTo(0, y);
   const tab = r === "reglages" ? "compte" : ["compte", "trades", "ordre", "choix"].includes(r) ? r : "traders";
   document.querySelectorAll("nav a").forEach(a => a.getAttribute("href") === "#" + tab ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
-  const n = seen ? feed.filter(e => e.t > seen).length : 0; $("badge").textContent = n || "";
+  const n = seen ? liveFeed().filter(e => e.t > seen).length : 0; $("badge").textContent = n || "";
   stamp();
 }
 function stamp() {
