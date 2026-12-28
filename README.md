@@ -41,6 +41,8 @@ Dans Compte, icône des réglages :
 
 Dans l'onglet Alertes, « Activer les notifications » abonne l'appareil (sur iPhone, l'app doit être installée sur l'écran d'accueil). L'app chiffre alors l'abonnement pour la clé d'envoi et ouvre une demande (issue) déjà remplie sur ce dépôt : il reste à toucher « Create ». La tâche n'accepte que les demandes du propriétaire du dépôt, envoie la notification de bienvenue, puis ferme la demande. La tâche GitHub Actions « Alertes traders » tourne en continu (une vérification par minute, par exécutions de 55 minutes qui s'enchaînent), applique les règles de `tools/watch10.py` (les mêmes que pour ntfy) et envoie les notifications avec la clé du secret `VAPID_PRIVATE_KEY`. La clé publique et le nom du dépôt sont dans `push.json`.
 
+Ordres en attente : la fiche d'un trader liste ses ordres en attente de 1 M$ et plus (limites, stops, take profit), regroupés par marché et par sens, avec leur distance au prix. Ils sont publics sur Hyperliquid.
+
 Vue d'ensemble : l'écran Traders compte les traders long, short et neutres (long ou short quand l'écart entre les longs et les shorts d'un trader dépasse 5 % de leur total et 10 k$). La tâche fait le même compte toutes les 4 minutes environ, sur les traders de `tools/watch10.py`, et envoie « Bascule : majorité long » ou « short » quand la majorité change de camp, avec au moins deux traders d'avance.
 
 ## Fichiers

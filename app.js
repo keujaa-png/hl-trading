@@ -750,6 +750,43 @@ async function loadPort(t) {
   const r = (await Promise.allSettled(t.accts.map(a => post({ type: "portfolio", user: a }, 20, true)))).filter(x => x.status === "fulfilled").map(x => Object.fromEntries(x.value));
   port[t.id] = r.length ? { r } : { fail: true }; if (route() === "t-" + traders.indexOf(t)) render();
 }
+// --- ordres en attente d'un trader : publics sur Hyperliquid, relus au plus une fois par minute tant que sa fiche est ouverte ---
+const ORD_MIN = 1e6; let ords = {};
+async function loadOrd(t) {
+  const o = ords[t.id]; if (o && (o.load || Date.now() - o.t < 6e4)) return;
+  ords[t.id] = { ...o, load: true, t: Date.now() };
+  const r = await Promise.allSettled(t.accts.flatMap(a => wanted(a).map(d => post({ type: "frontendOpenOrders", user: a, ...(d ? { dex: d } : {}) }, 20, true))));
+  if (r.every(x => x.status === "fulfilled")) {
+    const list = r.flatMap(x => x.value), dx = [...new Set(list.map(x => { const d = dexOf(x.coin); return d === "spot" ? "" : d }))];   // prix actuels, pour la distance au prix
+    const mids = Object.assign({}, ...(await Promise.allSettled(dx.map(d => post({ type: "allMids", ...(d ? { dex: d } : {}) }, 2, true)))).map(x => x.value || {}));
+    ords[t.id] = { t: Date.now(), list, mids };
+  } else ords[t.id] = { t: Date.now() - 4e4, list: o?.list, mids: o?.mids, fail: true };   // lecture incomplète : on garde la précédente et on réessaie vite
+  if (route() === "t-" + traders.indexOf(t)) render();
+}
+function ordGroups(t) {   // regroupés par marché, sens et type : une échelle d'ordres compte pour son total
+  const ps = book(t).ps, g = {}, seen = new Set();
+  for (const x of ords[t.id].list) {
+    if (seen.has(x.oid)) continue; seen.add(x.oid);
+    const trig = !!x.isTrigger, px = +(trig ? x.triggerPx : x.limitPx), buy = x.side === "B";
+    let sz = +x.sz || +x.origSz || 0; if (!sz && x.isPositionTpsl) sz = Math.abs(ps.find(p => p.c === x.coin)?.sz || 0);   // TP/SL de toute la position
+    if (!(px > 0) || !(sz > 0)) continue;
+    const kind = !trig ? "limit" : /Take Profit/.test(x.orderType) ? "tp" : "stop", k = [x.coin, buy, kind, !!x.reduceOnly].join("|");
+    const e = g[k] ||= { c: x.coin, buy, kind, ro: !!x.reduceOnly, n: 0, usd: 0, lo: px, hi: px };
+    e.n++; e.usd += sz * px; e.lo = Math.min(e.lo, px); e.hi = Math.max(e.hi, px);
+  }
+  return Object.values(g).sort((a, b) => b.usd - a.usd);
+}
+function vOrders(t) {
+  loadOrd(t); const o = ords[t.id];
+  if (!o?.list) return `<p class="mut">${o?.fail ? "Ordres en attente indisponibles pour le moment." : "Lecture des ordres en attente…"}</p>`;
+  const all = ordGroups(t), big = all.filter(e => e.usd >= ORD_MIN), rest = all.filter(e => e.usd < ORD_MIN), nr = rest.reduce((s, e) => s + e.n, 0);
+  const far = e => { const mid = +o.mids?.[e.c]; if (!(mid > 0)) return ""; const a = (e.lo / mid - 1) * 100, b = (e.hi / mid - 1) * 100, f = x => nf(Math.abs(x), 1);
+    return " · " + (Math.abs(a - b) < .05 ? `${f(a)} % ${a < 0 ? "sous le" : "au-dessus du"} prix` : a < 0 === b < 0 ? `de ${f(a < 0 ? b : a)} à ${f(a < 0 ? a : b)} % ${a < 0 ? "sous le" : "au-dessus du"} prix` : `de ${f(a)} % sous le prix à ${f(b)} % au-dessus`) };
+  const what = e => { const w = { limit: ["limite", "limites"], stop: ["stop", "stop"], tp: ["take profit", "take profit"] }[e.kind]; return `<span class="${e.buy ? "long" : "short"}">${e.n > 1 ? `${e.n} ${e.buy ? "achats" : "ventes"}` : e.buy ? "Achat" : "Vente"}</span> ${w[e.n > 1 ? 1 : 0]} ${esc(coin(e.c))}` };
+  return (big.map(e => `<div class="row"><div class="l1"><b>${what(e)}</b><span>${usd(e.usd)}</span></div><div class="mut">${e.n > 1 && e.lo !== e.hi ? `de ${nfq(e.lo)} à ${nfq(e.hi)} $` : `à ${nfq(e.lo)} $`}${far(e)}${e.ro ? " · réduit seulement la position" : ""}</div></div>`).join("") || `<p class="mut">Aucun ordre en attente de 1 M$ ou plus.</p>`)
+    + (nr ? `<p class="mut">${nr > 1 ? `${nr} ordres plus petits non affichés` : "1 ordre plus petit non affiché"}, ${usd(rest.reduce((s, e) => s + e.usd, 0))} au total.</p>` : "")
+    + (big.length ? `<p class="mut">Regroupés par marché et par sens. Un ordre en attente peut être annulé à tout moment.${o.fail ? " Dernière lecture incomplète." : ""}</p>` : "");
+}
 function pnlCurve(t) {
   const p = port[t.id]; if (!p?.r) return null;
   const s = p.r.map(x => (x[period]?.pnlHistory || []).map(([a, b]) => [a, +b])).filter(x => x.length > 1); if (!s.length) return null;
@@ -768,6 +805,7 @@ function vTrader(t) {
   ${ps.length ? `<div class="ends" style="margin-top:16px"><div class="short"><b>${usd(S)}</b>en short</div><div class="long"><b>${usd(L)}</b>en long</div><div class="${cls(u)}"><b>${sgn(u)}</b>latent</div></div>` : ""}
   <h2>PnL</h2>${chart}${seg("period", period, [["day", "24 h"], ["week", "7 j"], ["month", "30 j"], ["allTime", "Total"]])}
   <h2>${ps.length ? plur(ps.length, "position") : "Positions"}</h2>${ps.map(p => posCard(p, `<button class="txt" data-copy="${esc(p.a)}|${esc(p.c)}">Copier cette position</button>`, t.accts.length > 1 ? `<div style="grid-column:span 2"><dt>Compte</dt><dd>${p.a === t.accts[0] ? "principal" : short(p.a)}</dd></div>` : "")).join("") || `<p class="mut">Aucune position ouverte.</p>`}
+  <h2>Ordres en attente de 1 M$ et plus</h2>${vOrders(t)}
   <h2>Nouveaux trades</h2>${ms.map(e => tradeRow(e, false)).join("") || `<p class="mut">${fills[t.accts[0]] ? "Aucun nouveau trade de 1 M$ ou plus ces derniers jours." : "Lecture des ordres…"}</p>`}
   <h2>Nom affiché</h2><form id="ren"><input id="newname" value="${esc(names[t.id] || "")}" placeholder="${esc(name(t))}" aria-label="Nom affiché" autocomplete="off"><button class="act">Enregistrer le nom</button></form>
   <a class="txt" href="https://hypurrscan.io/address/${t.accts[0]}" target="_blank" rel="noopener">Voir sur Hypurrscan</a>${t.mine ? `<button class="txt short" id="del">Ne plus suivre</button>` : ""}`;
