@@ -350,6 +350,7 @@ function marks() {   // entrée, liquidation et ordres en attente, dessinés sur
 // ---------- ticket d'ordre ----------
 const TYPES = { market: "Marché", limit: "Limite", smkt: "Stop marché", slim: "Stop limite", tmkt: "Take marché", tlim: "Take limite", trail: "Stop suiveur", scale: "Échelonné", twap: "TWAP" };
 const HELP = { smkt: "Ordre au marché quand le prix atteint le déclenchement, contre toi.", slim: "Ordre limite placé quand le prix atteint le déclenchement, contre toi.", tmkt: "Ordre au marché quand le prix atteint le déclenchement, en ta faveur.", tlim: "Ordre limite placé quand le prix atteint le déclenchement, en ta faveur.", trail: "Stop au marché qui suit le prix et se déclenche quand il se retourne de l'écart choisi.", scale: "Plusieurs ordres limite répartis entre deux prix.", twap: "Gros ordre découpé en petits ordres au marché, à intervalles réguliers." };
+let stats = store.get("stats", { t: 0, d: null });   // win rate des traders, calculé chaque jour par la tâche GitHub « Statistiques traders »
 let quick = { on: false, amts: [], sel: 0, ...store.get("quick", {}) }, qHold = null, qBusy = false, qT = 0, qMsg = { text: "", ok: true };   // ordres en un geste
 let ticket = { coin: store.get("coin", "BTC"), side: 1, type: "market", unit: store.get("unit", "usd"), size: "", pct: 0, px: "", trig: "", lev: "", cross: true, ro: false, tpsl: false, tp: "", sl: "", tif: "Gtc", s0: "", s1: "", n: "5", skew: "1", min: "30", rnd: false, gap: "1", act: "", src: "" }, pickQ = "", pickCat = "tous", pickSort = "vol";
 async function selectCoin(c) {
@@ -692,6 +693,15 @@ async function openPicker() {
 const tv = v => seg("tv", v, [["traders", "Par trader"], ["marches", "Par marché"]]);
 // sens net d'un trader : long ou short si l'écart entre ses longs et ses shorts dépasse 5 % du total (et 10 k$), neutre sinon. Même règle que la tâche d'alertes.
 const dirOf = x => { const g = x.L + x.S, n = x.L - x.S; return g < 1e4 || Math.abs(n) < Math.max(1e4, .05 * g) ? 0 : Math.sign(n) };
+// --- win rate : part des sorties gagnantes (une sortie = une réduction ou une clôture de position d'au moins 10 k$, frais déduits) ---
+const statOf = t => { const s = !t.mine && stats.d?.traders?.[t.id]; return s && s.n > 0 ? s : null }, wrOf = s => Math.round(100 * s.w / s.n);
+function vStats(t) {
+  const s = statOf(t); if (!s) return `<p class="mut">${t.mine ? "Pas de win rate pour un trader ajouté sur ce téléphone : il est calculé pour les traders de la liste d'origine." : stats.d ? "Aucune sortie de 10 k$ ou plus dans l'historique disponible." : "Win rate pas encore disponible."}</p>`;
+  const L = s.n - s.w, part = p => p[1] ? `${Math.round(100 * p[0] / p[1])} % <span class="mut">sur ${p[1]}</span>` : "aucune";
+  return `<div class="big">${wrOf(s)} %</div><p class="mut">${s.w} ${s.w > 1 ? "sorties gagnantes" : "sortie gagnante"} sur ${s.n} depuis le ${new Date(s.since).toLocaleDateString("fr-FR", { day: "numeric", month: "long", year: "numeric" })}${s.cap ? ". Historique limité aux 10 000 dernières exécutions du compte" : ""}.</p>
+  <dl style="grid-template-columns:repeat(2,minmax(0,1fr))"><div><dt>Gain moyen</dt><dd class="long">${s.w ? usd(s.gw / s.w) : "aucun"}</dd></div><div><dt>Perte moyenne</dt><dd class="short">${L ? usd(s.gl / L) : "aucune"}</dd></div><div><dt>Sorties de longs gagnantes</dt><dd>${part(s.l)}</dd></div><div><dt>Sorties de shorts gagnantes</dt><dd>${part(s.s)}</dd></div></dl>
+  <p class="mut">Une sortie est une réduction ou une clôture de position d'au moins 10 k$, frais déduits. Calculé le ${dhm(stats.d.t)}, mis à jour chaque jour.</p>`;
+}
 function byMarket() {   // position nette de chaque trader sur chaque marché, au-dessus de 10 k$
   const by = {};
   for (const b of traders.map(book)) { const c = {}; for (const p of b.ps) c[p.c] = (c[p.c] || 0) + (p.sz > 0 ? p.v : -p.v); for (const [k, v] of Object.entries(c)) if (Math.abs(v) >= 1e4) { const o = by[k] ||= { L: 0, S: 0, nl: 0, ns: 0 }; v > 0 ? (o.L += v, o.nl++) : (o.S -= v, o.ns++) } }
@@ -701,7 +711,7 @@ function vTraders() {
   const b = traders.map(book), L = b.reduce((s, x) => s + x.L, 0), S = b.reduce((s, x) => s + x.S, 0), T = L + S;
   if (!T) return `<h1>Traders suivis</h1><p class="empty">${posT ? "Aucune position ouverte chez les traders suivis." : "Lecture des positions en cours…"}</p>`;
   const max = Math.max(...b.map(x => Math.max(x.L, x.S)));
-  b.sort({ taille: (x, y) => y.L + y.S - x.L - x.S, pnl: (x, y) => y.u - x.u, rang: () => 0 }[sort]);
+  b.sort({ taille: (x, y) => y.L + y.S - x.L - x.S, pnl: (x, y) => y.u - x.u, rang: () => 0, win: (x, y) => { const a = statOf(x.t), b = statOf(y.t); return (b ? b.w / b.n : -1) - (a ? a.w / a.n : -1) } }[sort] || (() => 0));
   const pc = Math.round(100 * Math.max(L, S) / T), d = b.map(dirOf), nl = d.filter(x => x > 0).length, ns = d.filter(x => x < 0).length, nn = d.length - nl - ns;
   const cnt = [[ns, "short"], [nl, "long"]].sort((x, y) => y[0] - x[0]).map(([n, w]) => `<b class="${w}">${n} ${w}</b>`).join(" · ") + (nn ? ` · ${plur(nn, "neutre")} ou sans position` : "");
   const top = byMarket().slice(0, 3).map(([c, o]) => `${esc(coin(c))} : ${[o.ns ? `<span class="short">${o.ns} short</span>` : "", o.nl ? `<span class="long">${o.nl} long</span>` : ""].filter(Boolean).join(", ")}`).join(" · ");
@@ -709,8 +719,8 @@ function vTraders() {
   <div class="split" aria-hidden="true"><i class="s" style="width:${100 * S / T}%"></i><i class="l" style="width:${100 * L / T}%"></i></div>
   <div class="ends"><div class="short"><b>${usd(S)}</b>en short</div><div class="long"><b>${usd(L)}</b>en long</div></div>
   <p class="cnt">Sur ${plur(d.length, "trader")} : ${cnt}</p>${top ? `<p class="mut">${top}. Le détail est dans « Par marché ».</p>` : ""}
-  ${tv("traders")}${seg("sort", sort, [["taille", "Taille"], ["pnl", "PnL latent"], ["rang", "Classement"]])}
-  ${b.map(({ t, ps, L, S, u }) => `<a class="row" href="#t-${traders.indexOf(t)}"><div class="l1"><b>${esc(name(t))}</b><span>${ps.length ? usd(L + S) : ""}</span></div>
+  ${tv("traders")}${seg("sort", sort, [["taille", "Taille"], ["pnl", "PnL latent"], ["win", "Win rate"], ["rang", "Classement"]])}
+  ${b.map(({ t, ps, L, S, u }) => `<a class="row" href="#t-${traders.indexOf(t)}"><div class="l1"><b>${esc(name(t))}${statOf(t) ? `<span class="wr">win rate ${wrOf(statOf(t))} %${statOf(t).n < 10 ? ` sur ${statOf(t).n}` : ""}</span>` : ""}</b><span>${ps.length ? usd(L + S) : ""}</span></div>
   ${ps.length ? `<div class="fly" aria-hidden="true"><i class="s" style="width:${S ? `max(2px,${100 * S / max}%)` : 0}"></i><i class="l" style="width:${L ? `max(2px,${100 * L / max}%)` : 0};grid-column:2"></i></div>
   <div class="l2"><span>${ps.slice(0, 2).map(p => `${esc(coin(p.c))} <span class="${cls(p.sz)}">${side(p.sz)}</span>`).join(", ")}${ps.length > 2 ? ` et ${ps.length - 2} de plus` : ""}</span><span class="${cls(u)}">${sgn(u)}</span></div>` : `<div class="l2"><span>Aucune position ouverte</span><span></span></div>`}</a>`).join("")}
   <h2>Ajouter un trader</h2><form id="add"><input id="addr" placeholder="Adresse 0x…" aria-label="Adresse Hyperliquid" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off"><input id="nick" placeholder="Nom (facultatif)" aria-label="Nom du trader" autocomplete="off"><p class="short" id="adderr" role="alert" hidden></p><button class="act">Suivre ce trader</button></form>
@@ -804,6 +814,7 @@ function vTrader(t) {
   return `<a class="txt" href="#traders">Retour aux traders</a><h1>${esc(name(t))}</h1><p class="mut">${short(t.accts[0])}${t.accts.length > 1 ? ` et ${plur(t.accts.length - 1, "compte")} lié${t.accts.length > 2 ? "s" : ""}` : ""}${t.mine ? "" : `, alerte ${t.id === "0x15a4" ? "à chaque mouvement" : "dès " + usd(t.min)}`}</p>
   ${ps.length ? `<div class="ends" style="margin-top:16px"><div class="short"><b>${usd(S)}</b>en short</div><div class="long"><b>${usd(L)}</b>en long</div><div class="${cls(u)}"><b>${sgn(u)}</b>latent</div></div>` : ""}
   <h2>PnL</h2>${chart}${seg("period", period, [["day", "24 h"], ["week", "7 j"], ["month", "30 j"], ["allTime", "Total"]])}
+  <h2>Win rate</h2>${vStats(t)}
   <h2>${ps.length ? plur(ps.length, "position") : "Positions"}</h2>${ps.map(p => posCard(p, `<button class="txt" data-copy="${esc(p.a)}|${esc(p.c)}">Copier cette position</button>`, t.accts.length > 1 ? `<div style="grid-column:span 2"><dt>Compte</dt><dd>${p.a === t.accts[0] ? "principal" : short(p.a)}</dd></div>` : "")).join("") || `<p class="mut">Aucune position ouverte.</p>`}
   <h2>Ordres en attente de 1 M$ et plus</h2>${vOrders(t)}
   <h2>Nouveaux trades</h2>${ms.map(e => tradeRow(e, false)).join("") || `<p class="mut">${fills[t.accts[0]] ? "Aucun nouveau trade de 1 M$ ou plus ces derniers jours." : "Lecture des ordres…"}</p>`}
@@ -1127,7 +1138,21 @@ async function pushInit() {
   } catch {}
   if (route() === "trades") render();
 }
-document.addEventListener("visibilitychange", () => { if (!document.hidden) pushCheck() });
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { pushCheck(); loadStats() } });
+let statsBusy = false;
+async function loadStats() {   // lu au plus toutes les 6 heures dans la demande GitHub dont le numéro est dans push.json ; seule celle écrite par la tâche est acceptée
+  if (statsBusy || Date.now() - stats.t < 6 * 36e5) return; statsBusy = true;
+  try {
+    const c = await pushCfgLoad(); if (!c.stats) return;
+    const r = await fetch(`https://api.github.com/repos/${c.repo}/issues/${c.stats}`, { cache: "no-store" }); if (!r.ok) throw 0;
+    const x = await r.json(), m = x.user?.login === "github-actions[bot]" && /```json\n([\s\S]*?)\n```/.exec(x.body || ""), d = m && JSON.parse(m[1]);
+    if (!d || d.v !== 1 || typeof d.traders !== "object" || !d.traders) throw 0;
+    for (const s of Object.values(d.traders)) if (![s.n, s.w, s.gw, s.gl, s.since, ...s.l, ...s.s].every(Number.isFinite)) throw 0;
+    stats = { t: Date.now(), d }; store.set("stats", stats); if (route() === "traders" || curTrader()) render();
+  } catch { stats.t = Date.now() - 6 * 36e5 + 6e5 }   // illisible : nouvel essai dans 10 minutes, on garde les chiffres précédents
+  finally { statsBusy = false }
+}
+loadStats();
 document.addEventListener("click", e => { if (e.target.closest?.("#pushgh")) { store.set("pushT", Date.now()); push.err = ""; setTimeout(() => { render(true); pushCheck() }, 1500) } }, true);
 async function pushToggle() {
   if (push.busy) return; push.busy = true; push.err = ""; let step = "autorisation";
