@@ -1028,13 +1028,13 @@ async function linkAccount(d) {
 
 // ---------- gestes ----------
 function go(h) { if (route() === h) render(true); else location.hash = h }
-function btcLink() {   // la notification « gros mouvement du BTC » ouvre #ordre:BTC : on passe le ticket sur BTC, rien d'autre n'est accepté
-  if (location.hash !== "#ordre:BTC") return; history.replaceState(null, "", "#ordre"); scroll.ordre = 0; ticket.src = "";
-  if (ticket.coin !== "BTC") Object.assign(ticket, { coin: "BTC", px: "", trig: "", tp: "", sl: "", s0: "", s1: "", lev: "", size: "", pct: 0, act: "" }), store.set("coin", "BTC"), aad = null, grp = 0, book2 = { coin: "", b: [], a: [], t: 0 }, tape = { coin: "", l: [] };
+function btcLink() {   // une notification de gros mouvement ouvre #ordre:MARCHE : on passe le ticket sur ce marché (nom simple uniquement), et on le dit
+  const m = /^#ordre:([A-Za-z0-9]{1,12})$/.exec(location.hash); if (!m) return; const c = m[1]; history.replaceState(null, "", "#ordre"); scroll.ordre = 0; ticket.src = "";
+  if (ticket.coin !== c) { Object.assign(ticket, { coin: c, px: "", trig: "", tp: "", sl: "", s0: "", s1: "", lev: "", size: "", pct: 0, act: "" }); store.set("coin", c); aad = null; grp = 0; book2 = { coin: "", b: [], a: [], t: 0 }; tape = { coin: "", l: [] }; setTimeout(() => toast("Ticket ouvert sur " + c), 300) }
 }
 function enter() { const r = route(); feeds(); if (r === "compte" || r === "ordre" || r === "reglages") loadMe(!me.t || Date.now() - me.t > 6e4); if (r === "ordre") selectCoin(ticket.coin); else if (r === "choix") openPicker(); }
 addEventListener("hashchange", () => { btcLink(); closeSheet(); render(true); enter() });
-if ("serviceWorker" in navigator) navigator.serviceWorker.addEventListener("message", e => { if (e.data?.open === "#ordre:BTC" || e.data?.open === "#trades") { if (location.hash === e.data.open) return; location.hash = e.data.open } });   // notification touchée alors que l'app est déjà ouverte
+if ("serviceWorker" in navigator) navigator.serviceWorker.addEventListener("message", e => { const o = e.data?.open; if (typeof o === "string" && (o === "#trades" || /^#ordre:[A-Za-z0-9]{1,12}$/.test(o)) && location.hash !== o) location.hash = o });   // notification touchée alors que l'app est déjà ouverte
 $("refresh").onclick = () => { const r = route(); if (r === "compte" || r === "reglages") { softT = 0; loadMe(true) } else if (r === "choix") { mkErr = ""; cur().mk = {}; stamp(); openPicker() } else if (r === "ordre") { delete cur().mk[dexOf(ticket.coin)]; selectCoin(ticket.coin) } else { refreshPos(); refreshFills() } };
 function setFav(c) { favs = favs.includes(c) ? favs.filter(x => x !== c) : [...favs, c]; store.set("favs", favs) }
 $("view").addEventListener("click", e => {
@@ -1207,10 +1207,10 @@ async function pushToggle() {
 const pushBox = () => {
   if (!push.can) return `<p class="note">Pour recevoir les alertes en notification, installe l'app sur l'écran d'accueil (Partager, puis « Sur l'écran d'accueil ») et ouvre-la depuis son icône.</p>`;
   const err = push.err ? `<br><span class="short">${esc(push.err)}</span>` : "", sentAt = store.get("pushT", 0);
-  if (push.on) return `<p class="note">Notifications activées sur cet appareil : trades des traders suivis, bascule de la majorité, et gros mouvement du BTC (1,5 % en une minute ou 2,5 % en cinq minutes, détecté en direct), avec le dernier titre du canal Telegram Tree News s'il a moins de 10 minutes. Appareil enregistré le ${dhm(store.get("pushOk", 0))}. <button class="txt" id="pushbtn">Désactiver</button>${err}</p>`;
+  if (push.on) return `<p class="note">Notifications activées sur cet appareil : trades des traders suivis, bascule de la majorité, et gros mouvement en direct sur les marchés à fort volume (BTC, ETH, SOL, HYPE, ZEC, PUMP…), avec le titre Tree News qui l'explique quand il y en a un. Appareil enregistré le ${dhm(store.get("pushOk", 0))}. <button class="txt" id="pushbtn">Désactiver</button>${err}</p>`;
   if (push.link) return `<p class="note">${sentAt ? `Demande ouverte le ${dhm(sentAt)}. Si tu as bien touché « Create » sur GitHub, la notification « Notifications activées » arrive en une à deux minutes et cet écran se met à jour.` : "Dernière étape : enregistre cet iPhone auprès de la tâche d'alertes. Le lien ouvre GitHub avec une demande déjà remplie (connecte-toi si GitHub le demande) : touche « Create » sans rien modifier, puis reviens ici."}
     <a class="txt" id="pushgh" href="${esc(push.link)}" target="_blank" rel="noopener">${sentAt ? "Rouvrir la demande GitHub" : "Enregistrer sur GitHub"}</a> · <button class="txt" id="pushbtn">Annuler</button>${err}</p>`;
-  return `<p class="note">Reçois une notification à chaque nouveau trade des traders suivis, et dès que le BTC bouge fort (1,5 % en une minute ou 2,5 % en cinq minutes). <button class="txt" id="pushbtn">Activer les notifications</button>${err}</p>`;
+  return `<p class="note">Reçois une notification à chaque nouveau trade des traders suivis, et dès qu'un marché à fort volume bouge fort (BTC, ETH, SOL, HYPE, ZEC, PUMP…). <button class="txt" id="pushbtn">Activer les notifications</button>${err}</p>`;
 };
 
 // ---------- verrou Face ID ----------

@@ -1,34 +1,43 @@
 #!/usr/bin/env python3
-# Surveille le prix du BTC sur Hyperliquid en continu (flux en direct) et envoie une notification de l'app dès qu'il bouge fort :
-# au moins FAST % en une minute, ou au moins SLOW % en cinq minutes. Un quart d'heure de silence par sens ensuite, avec une seule relance si le mouvement atteint MORE %. 
-# Lit aussi les canaux Telegram publics de NEWS (page d'aperçu web, sans compte) : le dernier titre récent est joint à l'alerte de prix,
-# et un titre publié dans les trois minutes qui suivent une alerte part dans une seconde notification.
+# Surveille en continu (flux en direct d'Hyperliquid) le prix des marchés où il y a du volume et envoie une notification de l'app
+# dès que l'un d'eux bouge fort. Pour le BTC : au moins FAST % en une minute, ou au moins SLOW % en cinq minutes. Pour les autres
+# marchés, ces seuils sont multipliés par leur volatilité habituelle comparée à celle du BTC. Un quart d'heure de silence par marché
+# et par sens ensuite, avec une seule relance si le mouvement s'accentue. Quand tout le marché bouge ensemble, une seule notification.
+# Reçoit aussi les titres de Tree News en direct (flux gratuit, sans clé) : le dernier titre récent est joint à l'alerte, en préférant
+# ceux qui parlent du marché concerné et les dépêches ; un tel titre qui tombe dans les trois minutes après une alerte part dans une
+# seconde notification.
 # Tourne en arrière-plan pendant toute l'exécution de la tâche « Alertes traders ». Les appareils abonnés sont lus dans state/push_state.json, tenu à jour par tools/alerts.py.
-import asyncio, datetime, html, json, os, re, sys, time
+import asyncio, json, os, re, sys, time, urllib.request
 from collections import deque
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATE_DIR = os.path.join(ROOT, "state"); SUBS = os.path.join(STATE_DIR, "push_state.json"); STATE = os.path.join(STATE_DIR, "price_state.json")
-COIN = "BTC"
-FAST, SLOW = float(os.environ.get("BTC_FAST") or 1.5), float(os.environ.get("BTC_SLOW") or 2.5)   # % en 60 secondes, % en 5 minutes (sur six mois : 6 à 7 alertes par mois)
-SILENCE = 15 * 60              # secondes sans nouvelle alerte dans le même sens
-MORE = 3.0                     # une seconde alerte si le mouvement atteint ce % depuis son point de départ (et un point de plus que la première), pendant le silence
+FAST, SLOW = float(os.environ.get("BTC_FAST") or 1.5), float(os.environ.get("BTC_SLOW") or 2.5)   # seuils du BTC : % en 60 secondes, % en 5 minutes
+SILENCE = 15 * 60              # secondes sans nouvelle alerte sur le même marché dans le même sens
+MORE = 3.0                     # une seconde alerte si le mouvement du BTC atteint ce % depuis son point de départ (et un point de plus que la première), pendant le silence
 STEP = 0.25                    # un point de prix gardé toutes les 250 ms au plus
-NEWS = [("TreeNewsFeed", "Tree News")]   # canaux Telegram publics lus pour les titres : (identifiant du canal, nom affiché)
-TG = "https://t.me/s/"         # page d'aperçu publique d'un canal
+ALWAYS = ["BTC", "ETH", "SOL", "HYPE", "ZEC", "PUMP"]   # marchés toujours suivis
+VOL_MIN, MAX_COINS = 50e6, 8   # s'y ajoutent les marchés à plus de 50 M$ de volume sur 24 h, 8 marchés au plus
+K0 = {"BTC": 1.0, "ETH": 1.4, "SOL": 1.5, "HYPE": 2.0, "ZEC": 2.8, "PUMP": 2.6}   # volatilité comparée au BTC, si Hyperliquid ne répond pas au départ
+K_MAX, K_AGE = 6.0, 12 * 3600  # multiplicateur plafonné ; recalculé toutes les 12 heures
+BUSY = 0.25                    # journée agitée : chaque notification de prix envoyée dans l'heure relève tous les seuils de 25 %
+GROUP = 5 * 60                 # mouvement d'ensemble : pendant 5 minutes, les autres marchés qui suivent dans le même sens ne sont pas notifiés à part
+TREE = "wss://news.treeofalpha.com/ws"   # flux en direct de Tree News, ouvert à tous ; en gratuit, les blogs et les sources officielles arrivent avec 5 secondes de retard
+BREAKING = {"aggrnews": "Aggr News", "treenewsfeed": "Tree News"}   # comptes X qui ne publient que des dépêches : toujours retenus
+MEDIA = {"theblockco", "coindesk", "wublockchain", "lookonchain"}   # comptes X de médias : retenus pour le BTC quand ils en parlent
+WIRES = ("Terminal", "Bloomberg")   # sources de dépêches du flux, retenues si elles arrivent
 RECENT = 10 * 60               # un titre de moins de 10 minutes est joint à l'alerte de prix
 AFTER = 3 * 60                 # un titre publié dans les 3 minutes après une alerte part en seconde notification
-CALM, HOT = 20, 3              # secondes entre deux lectures des canaux : au calme, et quand le prix s'agite ou juste après une alerte
 
 class Detector:
-    """Reçoit les prix un par un ; rend une alerte (dict) quand le mouvement dépasse un seuil, sinon None."""
-    def __init__(self, last=None):
-        self.pts = deque(); self.heat = 0; self.last = dict(last or {})   # last : par sens, {"t", "ref", "more"} de la dernière alerte
-    def feed(self, t, px):
+    """Un marché. Reçoit ses prix un par un ; rend une alerte (dict) quand le mouvement dépasse un seuil, sinon None. k : volatilité comparée au BTC."""
+    def __init__(self, last=None, k=1.0):
+        self.pts = deque(); self.last = dict(last or {}); self.fast, self.slow, self.more = FAST * k, SLOW * k, MORE * k   # last : par sens, {"t", "ref", "more", "pct"} de la dernière alerte
+    def feed(self, t, px, x=1.0):   # x : relèvement des seuils quand la journée est agitée
         if self.pts and t - self.pts[-1][0] < STEP: return None
         self.pts.append((t, px))
         while t - self.pts[0][0] > 300: self.pts.popleft()
-        for win, pct in ((60, FAST), (300, SLOW)):
+        for win, pct in ((60, self.fast * x), (300, self.slow * x)):
             seg = [p for p in reversed(self.pts) if t - p[0] <= win]   # du plus récent au plus ancien : à prix égal, on part de l'extrême le plus récent
             lo = min(seg, key=lambda p: p[1]); hi = max(seg, key=lambda p: p[1])
             for d, ref in ((1, lo), (-1, hi)):
@@ -38,112 +47,200 @@ class Detector:
                 if prev and t - prev["t"] < SILENCE: continue
                 self.last[k] = {"t": t, "ref": ref[1], "more": False, "pct": abs(move)}
                 return {"d": d, "pct": move, "secs": max(1, round(t - ref[0])), "from": ref[1], "px": px, "kind": "move"}
-        self.heat = max((max(abs(px / min(p[1] for p in seg) - 1), abs(px / max(p[1] for p in seg) - 1)) * 100 / pct) for win, pct in ((60, FAST), (300, SLOW)) for seg in [[p for p in self.pts if t - p[0] <= win]])   # 1 = seuil atteint
         for k, d in (("up", 1), ("down", -1)):   # le mouvement s'accentue pendant le silence : une seule relance
             prev = self.last.get(k)
-            if prev and not prev["more"] and t - prev["t"] < SILENCE and d * (px / prev["ref"] - 1) * 100 >= max(MORE, prev.get("pct", 0) + 1):   # au moins MORE %, et au moins un point de plus que l'alerte déjà envoyée
+            if prev and not prev["more"] and t - prev["t"] < SILENCE and d * (px / prev["ref"] - 1) * 100 >= max(self.more, prev.get("pct", 0) + self.fast * 2 / 3):   # au moins MORE %, et nettement plus que l'alerte déjà envoyée
                 prev["more"] = True
                 return {"d": d, "pct": (px / prev["ref"] - 1) * 100, "secs": max(1, round(t - prev["t"])), "from": prev["ref"], "px": px, "kind": "more"}
         return None
+    def drift(self, d, t):
+        """Mouvement en cours dans le sens d : (% sur cinq minutes, part du seuil atteinte, de 0 à 1 et plus)."""
+        if not self.pts or t - self.pts[-1][0] > 30: return 0, 0
+        px = self.pts[-1][1]; best = (0, 0)
+        for win, pct in ((60, self.fast), (300, self.slow)):
+            seg = [p[1] for p in self.pts if t - p[0] <= win]
+            if seg: m = (px / (min(seg) if d > 0 else max(seg)) - 1) * 100; best = (m, max(best[1], d * m / pct))
+        return best
 
-def posts(page):
-    """Titres d'une page d'aperçu Telegram : liste de (numéro, heure en secondes, texte nettoyé), du plus ancien au plus récent."""
-    out = []
-    for b in page.split('<div class="tgme_widget_message_wrap')[1:]:
-        n = re.search(r'data-post="[^"/]+/(\d+)"', b); t = re.search(r'<time datetime="([^"]+)"', b); x = re.search(r'<div class="tgme_widget_message_text js-message_text"[^>]*>(.*?)</div>', b, re.S)
-        if not (n and t and x): continue
-        try: ts = datetime.datetime.fromisoformat(t.group(1)).timestamp()
-        except ValueError: continue
-        s = html.unescape(re.sub(r"<[^>]+>", " ", x.group(1))); s = re.sub(r"https?://\S+", " ", s); s = "".join(c if c.isprintable() else " " for c in s)
-        s = " ".join(s.split()).lstrip("* ").strip()
-        if s: out.append((int(n.group(1)), ts, s[:140] + ("…" if len(s) > 140 else "")))
-    return sorted(out)
+class Market:
+    """Tous les marchés suivis. feed() rend l'alerte à notifier, ou None : quand tout le marché bouge ensemble, seule la première alerte part, et elle cite les autres marchés qui bougent."""
+    def __init__(self, ks, last=None):
+        self.det = {c: Detector((last or {}).get(c), k) for c, k in ks.items()}; self.sent = {}; self.log = deque()   # sent : ("BTC", "MKT" ou "ALT", sens) -> heure de la dernière notification ; log : heures des notifications de la dernière heure
+    def feed(self, coin, t, px):
+        while self.log and t - self.log[0] > 3600: self.log.popleft()
+        a = self.det[coin].feed(t, px, 1 + BUSY * len(self.log))
+        if not a: return None
+        d = a["d"]; a["coin"] = coin
+        mkt = coin != "BTC" and "BTC" in self.det and self.det["BTC"].drift(d, t)[1] >= 0.5   # le BTC bouge aussi dans ce sens : c'est un mouvement d'ensemble
+        if coin != "BTC":
+            if t - self.sent.get(("BTC", d), 0) < GROUP: return None   # le BTC vient d'être annoncé dans ce sens : ce marché suit
+            if mkt and t - self.sent.get(("MKT", d), 0) < GROUP: return None   # le mouvement d'ensemble vient d'être annoncé avec un autre marché
+        elif a["kind"] == "move" and t - self.sent.get(("MKT", d), 0) < GROUP: return None   # déjà annoncé avec un autre marché, qui citait le BTC ; la relance du BTC reste possible
+        if a["kind"] == "move": self.sent[("BTC" if coin == "BTC" else "MKT" if mkt else "ALT", d)] = t
+        self.log.append(t)
+        o = [(c, x.drift(d, t)) for c, x in self.det.items() if c != coin]
+        a["others"] = [(c, m) for c, (m, h) in sorted(o, key=lambda y: -y[1][1]) if h >= 0.5][:3]   # les autres marchés qui bougent dans le même sens
+        return a
+
+def clean(s, n=140):
+    s = re.sub(r"https?://\S+", " ", str(s)); s = "".join(c if c.isprintable() else " " for c in s); s = re.sub(r"^\s*\[[^\]]{1,4}\]\s*", "", s)
+    s = " ".join(s.split()).lstrip("* ").strip(); return s[:n] + ("…" if len(s) > n else "")
+def headline(d):
+    """Lit un message du flux Tree News. Rend (rang, nom de la source, texte, marchés cités) ou None s'il ne nous sert pas.
+    Rang 1 : dépêche. Rang 2 : média qui parle du BTC. Rang 3 : autre titre qui cite un marché."""
+    if not isinstance(d, dict) or not isinstance(d.get("title"), str): return None
+    info = d.get("info") if isinstance(d.get("info"), dict) else {}; src = d.get("source"); title = d["title"]; body = d.get("body") if isinstance(d.get("body"), str) else ""
+    if info.get("isReply") or info.get("isRetweet"): return None
+    sug = d.get("suggestions") if isinstance(d.get("suggestions"), list) else []
+    coins = {str(s.get("coin")).upper() for s in sug if isinstance(s, dict) and isinstance(s.get("coin"), str) and 1 <= len(s["coin"]) <= 12}
+    if isinstance(d.get("coin"), str) and 1 <= len(d["coin"]) <= 12: coins.add(d["coin"].upper())
+    m = re.match(r"\s*(.{1,60}?)\s*\(@(\w{1,30})\)\s*:?\s*", title)   # message venu de X : « Nom (@compte): texte », ou le texte dans body
+    if m and (src in (None, "Twitter") or info.get("twitterId")):
+        acct = m.group(2).lower(); txt = clean(title[m.end():] or body); name = BREAKING.get(acct) or clean(m.group(1), 30); rank = 1 if acct in BREAKING else 2 if acct in MEDIA else 3
+    elif src in WIRES: txt = clean(title); name = "Bloomberg" if src == "Bloomberg" else "Tree News"; rank = 1
+    elif src in ("Blogs", "usGov"):
+        head, sep, rest = title.partition(": "); ok = sep and len(head) <= 30 and clean(rest)
+        txt = clean(rest) if ok else clean(title); name = (clean(head, 30).title() if head.isupper() and len(head) > 4 else clean(head, 30)) if ok else "Tree News"; rank = 2
+    elif isinstance(src, str) and src:   # annonces d'exchanges (Binance, Upbit, Bithumb…) : la traduction anglaise quand elle existe
+        txt = clean(d["en"] if isinstance(d.get("en"), str) and d["en"].strip() else title); name = clean(src, 20); rank = 3
+    else: return None
+    if txt.upper().startswith(name.upper() + ": "): txt = txt[len(name) + 2:].strip()   # « THE BLOCK: … » publié par le compte The Block
+    if not txt: return None
+    if re.search(r"\b(BTC|BITCOIN)\b", txt, re.I): coins.add("BTC")
+    elif rank == 2: rank = 3   # un média qui ne parle pas du BTC ne vaut que pour les marchés qu'il cite
+    if rank == 3 and not coins: return None
+    return rank, name, txt, coins
+
+def fits(h, coin):
+    """Ce titre peut-il accompagner une alerte sur ce marché ? Pour le BTC : dépêche, ou média qui en parle. Pour un autre marché : titre qui le cite, ou dépêche."""
+    return h[0] == 1 or (h[0] == 2 if coin == "BTC" else alias(coin) in h[3])
+def late(h, coin): return h[0] == 1 or (coin != "BTC" and alias(coin) in h[3])   # ce qui vaut une seconde notification après une alerte : une dépêche, ou un titre qui cite ce marché (pour le BTC, trop d'articles en parlent)
+def alias(coin): return coin[1:] if len(coin) > 1 and coin[0] == "k" and coin[1:].isupper() else coin.upper()   # kPEPE sur Hyperliquid = PEPE dans les titres
 
 class News:
-    """Garde les derniers titres de chaque canal. recent(now) rend le titre à joindre à une alerte ; fresh() rend les titres arrivés depuis une alerte."""
-    def __init__(self): self.seen = {}; self.last = {}; self.wait = 0; self.err = ""   # seen : canal -> {numéro: (heure, texte)} ; last : canal -> plus grand numéro connu
-    def take(self, chan, items):
-        new = []
-        for n, ts, s in items:
-            if n > self.last.get(chan, 0):
-                if chan in self.last: new.append((chan, n, ts, s))   # à la première lecture, tout est déjà ancien
-                self.seen.setdefault(chan, {})[n] = (ts, s)
-        if items: self.last[chan] = max(self.last.get(chan, 0), items[-1][0])
-        for k in sorted(self.seen.get(chan, {}))[:-30]: del self.seen[chan][k]
-        return new
-    def recent(self, now):
-        best = None
-        for chan, name in NEWS:
-            for n, (ts, s) in self.seen.get(chan, {}).items():
-                if 0 <= now - ts <= RECENT and (not best or ts > best[0]): best = (ts, name, s)
-        return best
-    async def poll(self, http):
-        import aiohttp
-        new = []
-        for chan, name in NEWS:
-            try:
-                async with http.get(TG + chan, headers={"User-Agent": "Mozilla/5.0"}, timeout=aiohttp.ClientTimeout(total=8)) as r:
-                    if r.status == 429: self.wait = time.time() + 120; raise ConnectionError("Telegram demande de ralentir, pause de 2 minutes")
-                    if r.status != 200: raise ConnectionError("réponse %d" % r.status)
-                    first = chan not in self.last; items = posts(await r.text()); new += self.take(chan, items)
-                    if first: print("News : %s lu, %d titres, le dernier du %s UTC" % (name, len(items), time.strftime("%d/%m à %H:%M", time.gmtime(items[-1][1])) if items else "?"), flush=True)
-                if self.err: print("News : lecture de %s rétablie" % name, flush=True); self.err = ""
-            except Exception as e:
-                m = str(e) or type(e).__name__
-                if m != self.err: print("News : %s illisible (%s)" % (name, m), flush=True); self.err = m
-        return new
+    """Garde les titres récents. add() range un message du flux ; recent() rend le titre à joindre à une alerte."""
+    def __init__(self): self.items = deque(maxlen=400); self.ids = deque(maxlen=3000); self.n = 0
+    def add(self, d, now):
+        h = headline(d)
+        if not h: return None
+        k = str(d.get("_id") or h[2])
+        if k in self.ids or any(x[3] == h[2] for x in self.items): return None   # déjà reçu (le même titre revient parfois par deux sources)
+        t = d.get("time"); ts = t / 1000 if isinstance(t, (int, float)) and not isinstance(t, bool) and abs(t / 1000 - now) < 3600 else now
+        self.ids.append(k); x = (ts,) + h; self.items.append(x); self.n += 1; return x
+    def recent(self, now, coin="BTC"):
+        ok = [x for x in self.items if -30 <= now - x[0] <= RECENT and fits(x[1:], coin)]
+        if not ok: return None
+        if coin == "BTC": return max(ok, key=lambda x: (-x[1], x[0]))   # une dépêche d'abord, sinon le titre le plus récent
+        return max(ok, key=lambda x: (alias(coin) in x[4], x[1] == 1, x[0]))   # un titre qui cite ce marché d'abord
 
 def ago(s): return "à l'instant" if s < 20 else "il y a %d s" % s if s < 90 else "il y a %d min" % round(s / 60)
-def usd(x): return ("%.0f" % x if x >= 1000 else "%.4g" % x).replace(".", ",") if x < 1000 else "{:,.0f}".format(x).replace(",", " ")
+def usd(x): return "{:,.0f}".format(x).replace(",", " ") if x >= 1000 else ("%.2f" % x if x >= 10 else "%.4g" % x).replace(".", ",")
 def dur(s): return "%d s" % s if s < 90 else "%d min" % round(s / 60)
+def pc(x): return ("+" if x > 0 else "−") + ("%.1f" % abs(x)).replace(".", ",") + " %"
 def text(a, news=None, now=None):
-    sign = "+" if a["d"] > 0 else "−"; pct = ("%.1f" % abs(a["pct"])).replace(".", ","); end = "\n%s, %s : %s" % (news[1], ago(max(0, round(now - news[0]))), news[2]) if news else " Touche pour ouvrir le ticket."
-    if a["kind"] == "more": return "%s %s%s %% : le mouvement s'accentue" % (COIN, sign, pct), "%s $, parti de %s $.%s" % (usd(a["px"]), usd(a["from"]), end)
-    return "%s %s%s %% en %s" % (COIN, sign, pct, dur(a["secs"])), "%s $, contre %s $ %s plus tôt.%s" % (usd(a["px"]), usd(a["from"]), dur(a["secs"]), end)
+    coin = a.get("coin", "BTC"); end = ""
+    if a.get("others"): end += "\nAussi : " + ", ".join("%s %s" % (c, pc(m)) for c, m in a["others"])
+    if news: end += "\n%s, %s : %s" % (news[2], ago(max(0, round(now - news[0]))), news[3])
+    if not end: end = " Touche pour ouvrir le ticket."
+    if a["kind"] == "more": return "%s %s : le mouvement s'accentue" % (coin, pc(a["pct"])), "%s $, parti de %s $.%s" % (usd(a["px"]), usd(a["from"]), end)
+    return "%s %s en %s" % (coin, pc(a["pct"]), dur(a["secs"])), "%s $, contre %s $ %s plus tôt.%s" % (usd(a["px"]), usd(a["from"]), dur(a["secs"]), end)
 
-def send(title, body):
+def send(title, body, coin="BTC"):
     from pywebpush import webpush
     try: cfg = json.load(open(os.path.join(ROOT, "push.json"))); subs = json.load(open(SUBS)).get("subs") or []
     except Exception: subs = []
     key = os.environ.get("VAPID_PRIVATE_KEY", "").strip(); n = 0
     if not key: return 0
-    data = json.dumps({"title": title, "body": body, "url": "./#ordre:" + COIN}, ensure_ascii=False)
+    data = json.dumps({"title": title, "body": body, "url": "./#ordre:" + coin}, ensure_ascii=False)
     for s in subs:
         try: webpush(s, data, vapid_private_key=key, vapid_claims={"sub": cfg["contact"]}, ttl=120, headers={"Urgency": "high"}); n += 1   # périmée au bout de 2 minutes : une alerte de prix en retard ne sert à rien
         except Exception as e: print("Prix : envoi impossible (%s)" % type(e).__name__, flush=True)
     return n
 
+def hl(body):
+    return json.loads(urllib.request.urlopen(urllib.request.Request("https://api.hyperliquid.xyz/info", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}), timeout=15).read())
+def markets(known=()):
+    """Marchés à suivre : ceux d'ALWAYS, plus ceux qui ont le plus de volume sur 24 heures. known : ceux de l'exécution précédente, gardés si Hyperliquid ne répond pas."""
+    for k in range(2):
+        try:
+            meta, ctx = hl({"type": "metaAndAssetCtxs"}); vol = {u["name"]: float(c["dayNtlVlm"]) for u, c in zip(meta["universe"], ctx) if not u.get("isDelisted")}
+            base = [c for c in ALWAYS if c in vol]; more = [c for c in sorted(vol, key=vol.get, reverse=True) if vol[c] >= VOL_MIN and c not in ALWAYS and re.fullmatch(r"[A-Za-z0-9]{1,12}", c)]
+            return (base + more)[:max(MAX_COINS, len(base))]
+        except Exception as e:
+            print("Prix : liste des marchés illisible (%s %s)%s" % (type(e).__name__, getattr(e, "code", ""), ", nouvel essai dans 10 s" if k == 0 else ", marchés précédents gardés"), flush=True)
+            if k == 0: time.sleep(10)
+    return list(ALWAYS) + [c for c in known if c not in ALWAYS and re.fullmatch(r"[A-Za-z0-9]{1,12}", str(c))][:max(0, MAX_COINS - len(ALWAYS))]
+def vols(coins):
+    """Volatilité de chaque marché comparée au BTC : mouvement moyen sur 15 minutes, sur les dix derniers jours. Lève une erreur si Hyperliquid ne répond pas."""
+    v = {}
+    for c in coins:
+        r = hl({"type": "candleSnapshot", "req": {"coin": c, "interval": "15m", "startTime": int((time.time() - 10 * 86400) * 1000), "endTime": int(time.time() * 1000)}})
+        x = [abs(float(k["c"]) / float(k["o"]) - 1) for k in r if float(k["o"]) > 0]; v[c] = sum(x) / len(x) if len(x) >= 96 else None; time.sleep(5)   # espacé, pour ne pas gêner la surveillance des traders
+    if not v.get("BTC"): raise ValueError("pas de prix BTC")
+    return {c: 1.0 if c == "BTC" else round(min(K_MAX, max(1.0, v[c] / v["BTC"])), 2) if v.get(c) else K0.get(c, 3.0) for c in coins}
+
 async def watch(until):
     import aiohttp
-    try:
-        old = json.load(open(STATE)); det = Detector(old.get("last"))
-        det.pts.extend((t, px) for t, px in old.get("pts") or [] if 0 < time.time() - t <= 300)   # prix des cinq dernières minutes, gardés d'une exécution à l'autre : un mouvement pendant le relais est vu à la reprise
-    except Exception: det = Detector()
+    try: old = json.load(open(STATE))
+    except Exception: old = {}
+    loop = asyncio.get_running_loop(); oks = old.get("ks") if isinstance(old.get("ks"), dict) else {}; coins = await loop.run_in_executor(None, markets, list(oks))
+    ks = {c: 1.0 if c == "BTC" else float(oks.get(c) or K0.get(c, 3.0)) for c in coins}; ks_t = float(old.get("ks_t") or 0) if all(c in oks for c in coins) else 0
+    last = old.get("last") if isinstance(old.get("last"), dict) and all(isinstance(v, dict) and set(v) <= {"up", "down"} for v in old["last"].values()) else {}
+    mk = Market(ks, last); pts = old.get("pts") if isinstance(old.get("pts"), dict) else {}
+    for c, det in mk.det.items(): det.pts.extend((t, px) for t, px in pts.get(c) or [] if 0 < time.time() - t <= 300)   # prix des cinq dernières minutes, gardés d'une exécution à l'autre : un mouvement pendant le relais est vu à la reprise
+    def show(): print("Prix : marchés suivis et seuils (%% en 1 min, %% en 5 min) : %s" % ", ".join("%s %.1f/%.1f" % (c, d.fast, d.slow) for c, d in mk.det.items()), flush=True)
+    show()
     def save():
-        keep = []
-        for p in det.pts:
-            if not keep or p[0] - keep[-1][0] >= 5: keep.append(p)
-        try: json.dump({"last": det.last, "pts": keep}, open(STATE + ".tmp", "w")); os.replace(STATE + ".tmp", STATE)
+        out = {}
+        for c, det in mk.det.items():
+            keep = []
+            for p in det.pts:
+                if not keep or p[0] - keep[-1][0] >= 5: keep.append(p)
+            out[c] = keep
+        try: json.dump({"last": {c: d.last for c, d in mk.det.items()}, "pts": out, "ks": ks, "ks_t": ks_t}, open(STATE + ".tmp", "w")); os.replace(STATE + ".tmp", STATE)
         except Exception: pass
-    back = 1; beat = 0; saved = 0; news = News(); hot = [0, 0, ""]   # hot : lecture rapide des canaux jusqu'à cette heure, seconde notification possible jusqu'à cette heure, titre de l'alerte
-    loop = asyncio.get_running_loop()
-    async def titles(http):   # lit les canaux en continu ; un titre qui arrive juste après une alerte de prix part en seconde notification
+    async def refresh():   # volatilités recalculées toutes les 12 heures, en arrière-plan : la surveillance démarre tout de suite avec les valeurs gardées
+        nonlocal ks, ks_t
+        await asyncio.sleep(45)
+        for k in range(3):
+            if time.time() - ks_t <= K_AGE or time.time() > until - 120: return
+            try: new = await loop.run_in_executor(None, vols, list(mk.det))
+            except Exception as e: print("Prix : volatilités illisibles (%s %s), valeurs gardées" % (type(e).__name__, getattr(e, "code", "")), flush=True); await asyncio.sleep(300); continue
+            ks = new; ks_t = time.time()
+            for c, d in mk.det.items(): d.fast, d.slow, d.more = FAST * ks[c], SLOW * ks[c], MORE * ks[c]
+            show(); save(); return
+    back = 1; beat = 0; saved = 0; news = News(); hot = {}   # hot : marché -> (seconde notification possible jusqu'à cette heure, titre de l'alerte)
+    async def titles(http):   # reçoit les titres en continu ; un titre qui arrive juste après une alerte de prix part en seconde notification
+        wait = 1; told = time.time()
         while time.time() < until:
             try:
-                if time.time() >= news.wait:
-                    for chan, n, ts, s in await news.poll(http):
-                        name = dict(NEWS)[chan]; print("News : %s - %s" % (name, s), flush=True)
-                        if time.time() <= hot[1] and time.time() - ts <= RECENT:
-                            hot[1] = 0; k = await loop.run_in_executor(None, send, "%s, après %s" % (name, hot[2]), s); print("News : titre envoyé à %d appareil(s)" % k, flush=True)
-            except Exception as e: print("News : erreur (%s)" % type(e).__name__, flush=True)
-            await asyncio.sleep(HOT if time.time() < hot[0] else CALM)
+                async with http.ws_connect(TREE, heartbeat=20, timeout=aiohttp.ClientWSTimeout(ws_close=5), max_msg_size=1 << 20) as ws:
+                    print("News : flux Tree News connecté", flush=True); t0 = time.time()
+                    while time.time() < until:
+                        try: m = await ws.receive(timeout=60)
+                        except asyncio.TimeoutError: continue   # pas de titre pendant une minute : normal aux heures creuses, le ping garde la ligne ouverte
+                        if m.type != aiohttp.WSMsgType.TEXT: raise ConnectionError("flux fermé")
+                        if time.time() - t0 > 60: wait = 1
+                        try: d = json.loads(m.data)
+                        except ValueError: continue
+                        now = time.time(); h = news.add(d, now)
+                        if not h: continue
+                        if h[1] == 1: print("News : %s - %s" % (h[2], h[3]), flush=True)
+                        who = [c for c, (end, _) in hot.items() if now <= end and now - h[0] <= RECENT and late(h[1:], c)]
+                        if who:
+                            c = max(who, key=lambda c: (alias(c) in h[4], hot[c][0])); label = hot[c][1]
+                            for x in who: hot.pop(x, None)
+                            k = await loop.run_in_executor(None, send, "%s, après %s" % (h[2], label), h[3], c); print("News : %s - %s - envoyé à %d appareil(s) après %s" % (h[2], h[3], k, label), flush=True)
+                        if now - told > 1800: told = now; print("News : %d titres retenus depuis le départ" % news.n, flush=True)
+            except Exception as e:
+                if time.time() < until: print("News : flux coupé (%s), reconnexion dans %d s" % (type(e).__name__, wait), flush=True); await asyncio.sleep(wait); wait = min(60, wait * 2)
     async with aiohttp.ClientSession() as http:
-        bg = asyncio.ensure_future(titles(http))
+        bg = asyncio.ensure_future(titles(http)); bg2 = asyncio.ensure_future(refresh())
         while time.time() < until:
             try:
                 async with http.ws_connect("wss://api.hyperliquid.xyz/ws", heartbeat=20, timeout=aiohttp.ClientWSTimeout(ws_close=5)) as ws:
-                    await ws.send_json({"method": "subscribe", "subscription": {"type": "bbo", "coin": COIN}})
-                    print("Prix %s : flux en direct connecté, alerte à %s %% en 1 min ou %s %% en 5 min" % (COIN, FAST, SLOW), flush=True); back = 1; ping = time.time()
+                    for c in mk.det: await ws.send_json({"method": "subscribe", "subscription": {"type": "bbo", "coin": c}})
+                    print("Prix : flux en direct connecté pour %d marchés" % len(mk.det), flush=True); back = 1; ping = time.time()
                     while time.time() < until:
                         try: m = await ws.receive(timeout=15)
                         except asyncio.TimeoutError: raise ConnectionError("flux muet")
@@ -152,21 +249,20 @@ async def watch(until):
                         if now - ping > 30: await ws.send_json({"method": "ping"}); ping = now
                         d = json.loads(m.data)
                         if d.get("channel") != "bbo": continue
-                        b = d["data"].get("bbo") or []
-                        if len(b) < 2 or not b[0] or not b[1]: continue
+                        c = d["data"].get("coin"); b = d["data"].get("bbo") or []
+                        if c not in mk.det or len(b) < 2 or not b[0] or not b[1]: continue
                         px = (float(b[0]["px"]) + float(b[1]["px"])) / 2
-                        a = det.feed(now, px)
-                        if det.heat >= 0.5: hot[0] = max(hot[0], now + 60)   # le prix s'agite : les canaux sont relus toutes les 3 secondes
+                        a = mk.feed(c, now, px)
                         if a:
-                            title, body = text(a, news.recent(now), now); hot[0] = now + AFTER; hot[1] = now + AFTER; hot[2] = title.split(" : ")[0].split(" en ")[0]
-                            n = await loop.run_in_executor(None, send, title, body)
+                            title, body = text(a, news.recent(now, c), now); hot[c] = (now + AFTER, title.split(" : ")[0].split(" en ")[0])
+                            n = await loop.run_in_executor(None, send, title, body, c)
                             print("Prix : %s - %s - envoyée à %d appareil(s) en %.1f s" % (title, body.replace("\n", " / "), n, time.time() - now), flush=True)
                             save(); saved = now
                         if now - saved > 20: save(); saved = now
-                        if now - beat > 600: beat = now; print("Prix %s : %s $" % (COIN, usd(px)), flush=True)
+                        if now - beat > 600 and c == "BTC": beat = now; print("Prix BTC : %s $" % usd(px), flush=True)
             except Exception as e:
                 if time.time() < until: print("Prix : flux coupé (%s), reconnexion dans %d s" % (type(e).__name__, back), flush=True); await asyncio.sleep(back); back = min(15, back * 2)
-        bg.cancel()
+        bg.cancel(); bg2.cancel()
 
 if __name__ == "__main__":
     os.makedirs(STATE_DIR, exist_ok=True)
