@@ -16,6 +16,7 @@ KEY = os.environ.get("VAPID_PRIVATE_KEY", "").strip()
 REPO = os.environ.get("GITHUB_REPOSITORY") or CFG["repo"]
 API, OWNER, TOKEN = "https://api.github.com/repos/" + REPO, REPO.split("/")[0].lower(), os.environ.get("GH_TOKEN", "")
 TITLE = "Abonnement notifications"
+SERVER = os.environ.get("SERVER") == "1"   # lancé par tools/server.py sur le serveur permanent : pas de jeton GitHub, lecture seule des demandes d'abonnement
 PCT, FLOOR = 0.5, 1e6   # seuil d'alerte : 50 % de la valeur du compte du trader, 1 M$ au minimum. Mêmes valeurs dans app.js (A_PCT, A_MIN).
 LINKS = "https://raw.githubusercontent.com/keujaa-png/bybit-spaghetti/main/linked_wallets.json"
 
@@ -33,7 +34,7 @@ def public_key(private):   # clé publique correspondant à la clé d'envoi, au 
 
 def gh(path, data=None, method=None):   # API GitHub du dépôt, avec le jeton de l'exécution
     req = urllib.request.Request(API + path, data=None if data is None else json.dumps(data).encode(), method=method,
-                                 headers={"Accept": "application/vnd.github+json", "Authorization": "Bearer " + TOKEN, "X-GitHub-Api-Version": "2022-11-28"})
+                                 headers={"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "hl-trading", **({"Authorization": "Bearer " + TOKEN} if TOKEN else {})})
     with urllib.request.urlopen(req, timeout=30) as r: return json.load(r)
 
 def unseal(text):   # abonnement chiffré par l'app pour la clé d'envoi : clé éphémère (65 octets), iv (12), AES-GCM
@@ -51,8 +52,9 @@ def unseal(text):   # abonnement chiffré par l'app pour la clé d'envoi : clé 
 
 def read_requests():   # demandes « Abonnement notifications … » ouvertes sur le dépôt par son propriétaire ; celles des autres comptes sont ignorées
     new = []
-    if not TOKEN or not OWNER: return new
-    try: issues = gh("/issues?state=all&creator=%s&per_page=30" % OWNER)
+    if not OWNER or (not TOKEN and not SERVER): return new
+    if SERVER and time.time() - st.get("req_t", 0) < 300: return new   # sans jeton, GitHub limite à 60 lectures par heure : une toutes les 5 minutes suffit
+    try: issues = gh("/issues?state=all&creator=%s&per_page=30" % OWNER); st["req_t"] = time.time()
     except Exception as e:
         print("Demandes d'abonnement illisibles :", type(e).__name__); return new
     for i in reversed(issues):   # de la plus ancienne à la plus récente
@@ -61,10 +63,12 @@ def read_requests():   # demandes « Abonnement notifications … » ouvertes su
         if not opened and i.get("state_reason") != "completed": continue
         try: s = unseal(i.get("body"))
         except Exception as e:
-            if opened: close(i, False, "Abonnement illisible (%s). Dans l'app : Alertes, « Annuler », puis « Activer les notifications »." % type(e).__name__)
+            if opened and TOKEN: close(i, False, "Abonnement illisible (%s). Dans l'app : Alertes, « Annuler », puis « Activer les notifications »." % type(e).__name__)
             continue
         known = s["endpoint"] in [x["endpoint"] for x in subs]
-        if opened:   # demande à traiter : l'appareil est (ré)enregistré, même s'il avait été écarté
+        if opened and not TOKEN:   # serveur : l'appareil est pris en compte tout de suite ; la bienvenue et la fermeture de la demande restent à la tâche GitHub
+            if not known and s["endpoint"] not in gone: subs.append(s)
+        elif opened:   # demande à traiter : l'appareil est (ré)enregistré, même s'il avait été écarté
             if s["endpoint"] in gone: gone.remove(s["endpoint"])
             if not known: subs.append(s)
             new.append((i, s))
@@ -95,9 +99,11 @@ def send(title, body, only=None):
 
 def thresholds():   # seuil par trader, d'après la valeur des comptes publiée par la tâche « Statistiques traders » ; à défaut, les dernières valeurs connues
     try:
-        i = gh("/issues/%d" % CFG["stats"]); d = json.loads(re.search(r"```json\n(.*?)\n```", i.get("body") or "", re.S).group(1))
+        if SERVER and st.get("eq") and time.time() - st.get("eq_t", 0) < 1800: raise StopIteration
+        i = gh("/issues/%d" % CFG["stats"]); st["eq_t"] = time.time(); d = json.loads(re.search(r"```json\n(.*?)\n```", i.get("body") or "", re.S).group(1))
         if i["user"]["login"] != "github-actions[bot]": raise ValueError("auteur inattendu")
         st["eq"] = {k: float(v) for k, v in d["eq"].items() if float(v) >= 0}
+    except StopIteration: pass
     except Exception as e: print("Valeur des comptes illisible (%s) : %s." % (type(e).__name__, "dernières valeurs connues" if st.get("eq") else "seuils fixes"))
     return {lab: [max(FLOOR, PCT * v), v] for lab, v in (st.get("eq") or {}).items()}
 
@@ -112,6 +118,13 @@ def watch():   # lignes d'alerte déjà rédigées
         print("API Hyperliquid injoignable, nouvel essai à la prochaine exécution."); return []
     return [] if out == "AUCUN" else [l.strip() for l in out.splitlines() if l.strip()]
 
+def standby():   # tâche GitHub : si le serveur permanent répond et tourne bien, c'est lui qui envoie ; cette tâche continue de tout suivre, sans envoyer, prête à reprendre
+    u = CFG.get("server")
+    if SERVER or not u: return False
+    try:
+        with urllib.request.urlopen(urllib.request.Request(u.rstrip("/") + "/health", headers={"User-Agent": "hl-trading"}), timeout=6) as r: d = json.load(r)
+        return bool(d.get("ok")) and abs(time.time() - float(d["t"])) < 120 and float(d["prix"]) < 60 and float(d["traders"]) < 200 and int(d["subs"]) >= 1
+    except Exception: return False
 ready = bool(KEY)
 if not ready: print("Clé d'envoi absente : ajoute le secret VAPID_PRIVATE_KEY dans les réglages du dépôt.")
 elif public_key(KEY) != CFG["vapid"]: sys.exit("Le secret VAPID_PRIVATE_KEY ne correspond pas à la clé publique de push.json.")
@@ -154,19 +167,21 @@ def majority():   # compte les traders long et short, toutes les 4 minutes envir
     side = "long" if L >= S + 2 else "short" if S >= L + 2 else None   # il faut deux traders d'avance pour changer de camp : pas d'aller-retour à égalité
     prev = st.get("maj")
     print("Vue d'ensemble : %d long, %d short, %d neutres - majorité %s" % (L, S, N, side or ("inchangée (%s)" % prev["side"] if prev else "indécise")))
-    if side and prev and prev["side"] != side:
+    if side and prev and prev["side"] != side and STANDBY: print("Bascule de la majorité vers", side, "- laissée au serveur")
+    elif side and prev and prev["side"] != side:
         n = send("Bascule : majorité %s" % side, "%d traders long, %d short, %d neutres. Avant : %d long, %d short." % (L, S, N, prev["L"], prev["S"])) if ready and subs else 0
         print("Bascule de la majorité vers", side, "- notification envoyée à", n, "appareil(s)")
     if side: st["maj"] = {"side": side, "L": L, "S": S, "N": N}
 
+STANDBY = standby()
 majority()
 lines = [l for l in watch() if hashlib.sha256(l.encode()).hexdigest()[:16] not in sent]
-print("Alertes :", len(lines), "- appareils abonnés :", len(subs))
-if ready and subs:
+print("Alertes :", len(lines), "- appareils abonnés :", len(subs), "- serveur actif, cette tâche reste en secours" if STANDBY else "")
+if ready and subs and not STANDBY:
     for l in lines[:8]:
         who, _, rest = l.partition(" : "); label = who.split(" ")[0]
         title = ("Trader " + label if label.startswith("#") else label) + (" (sous-compte)" if "sous-compte" in who else "")
         send(title, rest[:1].upper() + rest[1:])
     if len(lines) > 8: send("Traders suivis", "%d autres mouvements. Ouvre l'app pour les voir." % (len(lines) - 8))
 sent += [hashlib.sha256(l.encode()).hexdigest()[:16] for l in lines]
-json.dump({"subs": subs, "gone": gone[-50:], "sent": sent[-400:], "maj": st.get("maj"), "maj_t": st.get("maj_t", 0), "eq": st.get("eq")}, open(STATE, "w"))
+json.dump({"subs": subs, "gone": gone[-50:], "sent": sent[-400:], "maj": st.get("maj"), "maj_t": st.get("maj_t", 0), "eq": st.get("eq"), "eq_t": st.get("eq_t", 0), "req_t": st.get("req_t", 0)}, open(STATE, "w"))

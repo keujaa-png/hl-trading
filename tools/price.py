@@ -36,6 +36,10 @@ COMMENT = re.compile(r"\b(price|prices|falls?|fell|drops?|dropped|plunges?|plumm
 RECENT = 10 * 60               # news associée : publiée dans les 10 minutes avant le mouvement…
 AFTER = 3 * 60                 # … ou dans les 3 minutes après (l'alerte part alors à l'arrivée de la news)
 
+SERVER = os.environ.get("SERVER") == "1"   # lancé par tools/server.py sur le serveur permanent
+LAST = {"px": 0.0, "news": 0.0}   # heure du dernier prix reçu et de la dernière connexion au flux de news : lus par le serveur pour dire s'il tourne bien
+STANDBY = {"on": False}        # tâche GitHub : le serveur permanent tourne, c'est lui qui envoie
+
 class Detector:
     """Un marché. Reçoit ses prix un par un ; rend une alerte (dict) quand le mouvement dépasse un seuil, sinon None. k : volatilité comparée au BTC."""
     def __init__(self, last=None, k=1.0):
@@ -169,7 +173,7 @@ def send(title, body, coin="BTC"):
     try: cfg = json.load(open(os.path.join(ROOT, "push.json"))); subs = json.load(open(SUBS)).get("subs") or []
     except Exception: subs = []
     key = os.environ.get("VAPID_PRIVATE_KEY", "").strip(); n = 0
-    if not key: return 0
+    if not key or STANDBY["on"]: return 0
     data = json.dumps({"title": title, "body": body, "url": "./#ordre:" + coin}, ensure_ascii=False)
     for s in subs:
         try: webpush(s, data, vapid_private_key=key, vapid_claims={"sub": cfg["contact"]}, ttl=120, headers={"Urgency": "high"}); n += 1   # périmée au bout de 2 minutes : une alerte de prix en retard ne sert à rien
@@ -231,12 +235,22 @@ async def watch(until):
     mute = [0.0, ""]   # aucune alerte de prix jusqu'à cette heure, et la dépêche qui l'a décidé
     pending = {}   # marché -> (alerte, heure) : mouvement détecté sans news associée, gardé 3 minutes au cas où elle arrive
     back = 1; beat = 0; saved = 0; news = News(); hot = {}   # hot : marché -> (seconde notification possible jusqu'à cette heure, titre de l'alerte)
+    async def backup(http):   # tâche GitHub seulement : toutes les 45 secondes, regarde si le serveur permanent tourne ; si oui, rien n'est envoyé d'ici
+        try: url = json.load(open(os.path.join(ROOT, "push.json"))).get("server")
+        except Exception: url = None
+        while url and not SERVER and time.time() < until:
+            try:
+                async with http.get(url.rstrip("/") + "/health", timeout=aiohttp.ClientTimeout(total=6)) as r: d = await r.json()
+                on = bool(d.get("ok")) and abs(time.time() - float(d["t"])) < 120 and float(d["prix"]) < 60 and int(d["subs"]) >= 1
+            except Exception: on = False
+            if on != STANDBY["on"]: STANDBY["on"] = on; print("Prix : %s" % ("serveur actif, cette tâche reste en secours" if on else "serveur muet, cette tâche reprend les envois"), flush=True)
+            await asyncio.sleep(45)
     async def titles(http):   # reçoit les titres en continu ; un titre qui arrive juste après une alerte de prix part en seconde notification
         wait = 1; told = time.time()
         while time.time() < until:
             try:
                 async with http.ws_connect(TREE, heartbeat=20, timeout=aiohttp.ClientWSTimeout(ws_close=5), max_msg_size=1 << 20) as ws:
-                    print("News : flux Tree News connecté", flush=True); t0 = time.time()
+                    print("News : flux Tree News connecté", flush=True); t0 = time.time(); LAST["news"] = t0
                     while time.time() < until:
                         try: m = await ws.receive(timeout=60)
                         except asyncio.TimeoutError: continue   # pas de titre pendant une minute : normal aux heures creuses, le ping garde la ligne ouverte
@@ -270,7 +284,7 @@ async def watch(until):
             except Exception as e:
                 if time.time() < until: print("News : flux coupé (%s), reconnexion dans %d s" % (type(e).__name__, wait), flush=True); await asyncio.sleep(wait); wait = min(60, wait * 2)
     async with aiohttp.ClientSession() as http:
-        bg = asyncio.ensure_future(titles(http)); bg2 = asyncio.ensure_future(refresh())
+        bg = asyncio.ensure_future(titles(http)); bg2 = asyncio.ensure_future(refresh()); bg3 = asyncio.ensure_future(backup(http))
         while time.time() < until:
             try:
                 async with http.ws_connect("wss://api.hyperliquid.xyz/ws", heartbeat=20, timeout=aiohttp.ClientWSTimeout(ws_close=5)) as ws:
@@ -286,7 +300,7 @@ async def watch(until):
                         if d.get("channel") != "bbo": continue
                         c = d["data"].get("coin"); b = d["data"].get("bbo") or []
                         if c not in mk.det or len(b) < 2 or not b[0] or not b[1]: continue
-                        px = (float(b[0]["px"]) + float(b[1]["px"])) / 2
+                        px = (float(b[0]["px"]) + float(b[1]["px"])) / 2; LAST["px"] = now
                         a = mk.feed(c, now, px)
                         if a and now >= mute[0] and now % 1800 < SLOT: await asyncio.sleep(HOLD)   # juste après l'heure pile ou la demie : laisse à la dépêche le temps d'arriver
                         if a and time.time() < mute[0]:
@@ -302,7 +316,7 @@ async def watch(until):
                         if now - beat > 600 and c == "BTC": beat = now; print("Prix BTC : %s $" % usd(px), flush=True)
             except Exception as e:
                 if time.time() < until: print("Prix : flux coupé (%s), reconnexion dans %d s" % (type(e).__name__, back), flush=True); await asyncio.sleep(back); back = min(15, back * 2)
-        bg.cancel(); bg2.cancel()
+        bg.cancel(); bg2.cancel(); bg3.cancel()
 
 if __name__ == "__main__":
     os.makedirs(STATE_DIR, exist_ok=True)
