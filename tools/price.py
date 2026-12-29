@@ -3,7 +3,8 @@
 # dès que l'un d'eux bouge fort. Pour le BTC : au moins FAST % en une minute, ou au moins SLOW % en cinq minutes. Pour les autres
 # marchés, ces seuils sont multipliés par leur volatilité habituelle comparée à celle du BTC. Un quart d'heure de silence par marché
 # et par sens ensuite, avec une seule relance si le mouvement s'accentue. Quand tout le marché bouge ensemble, une seule notification.
-# Reçoit aussi les titres de Tree News en direct (flux gratuit, sans clé) : le dernier titre récent est joint à l'alerte, en préférant
+# Reçoit aussi les titres de Tree News en direct (flux gratuit, sans clé), sauf les statistiques économiques et décisions de taux (CPI, emploi, Fed…) :
+# le dernier titre récent est joint à l'alerte, en préférant
 # ceux qui parlent du marché concerné et les dépêches ; un tel titre qui tombe dans les trois minutes après une alerte part dans une
 # seconde notification.
 # Tourne en arrière-plan pendant toute l'exécution de la tâche « Alertes traders ». Les appareils abonnés sont lus dans state/push_state.json, tenu à jour par tools/alerts.py.
@@ -26,6 +27,7 @@ TREE = "wss://news.treeofalpha.com/ws"   # flux en direct de Tree News, ouvert �
 BREAKING = {"aggrnews": "Aggr News", "treenewsfeed": "Tree News"}   # comptes X qui ne publient que des dépêches : toujours retenus
 MEDIA = {"theblockco", "coindesk", "wublockchain", "lookonchain"}   # comptes X de médias : retenus pour le BTC quand ils en parlent
 WIRES = ("Terminal", "Bloomberg")   # sources de dépêches du flux, retenues si elles arrivent
+MACRO = re.compile(r"\b(CPI|PPI|PCE|NFP|NON-?FARM|PAYROLLS?|JOBLESS CLAIMS|UNEMPLOYMENT RATE|GDP|RETAIL SALES|ISM|PMI|JOLTS|CONSUMER (PRICES?|SENTIMENT|CONFIDENCE)|PRODUCER PRICES?|INFLATION (RATE|DATA|REPORT)|FOMC|RATE DECISION|(FED|ECB|BOJ|BOE|PBOC) (RAISES|HIKES|CUTS|LOWERS|HOLDS|LEAVES|KEEPS|MAINTAINS)|(RAISES|HIKES|CUTS|LOWERS|HOLDS|LEAVES|KEEPS) (INTEREST )?RATES?)\b", re.I)   # statistiques économiques et décisions de taux, publiées à heure fixe : jamais retenues
 RECENT = 10 * 60               # un titre de moins de 10 minutes est joint à l'alerte de prix
 AFTER = 3 * 60                 # un titre publié dans les 3 minutes après une alerte part en seconde notification
 
@@ -105,7 +107,7 @@ def headline(d):
         txt = clean(d["en"] if isinstance(d.get("en"), str) and d["en"].strip() else title); name = clean(src, 20); rank = 3
     else: return None
     if txt.upper().startswith(name.upper() + ": "): txt = txt[len(name) + 2:].strip()   # « THE BLOCK: … » publié par le compte The Block
-    if not txt: return None
+    if not txt or MACRO.search(txt): return None
     if re.search(r"\b(BTC|BITCOIN)\b", txt, re.I): coins.add("BTC")
     elif rank == 2: rank = 3   # un média qui ne parle pas du BTC ne vaut que pour les marchés qu'il cite
     if rank == 3 and not coins: return None
