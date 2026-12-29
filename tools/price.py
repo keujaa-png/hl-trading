@@ -2,6 +2,7 @@
 # Surveille en continu (flux en direct d'Hyperliquid) le prix des marchés où il y a du volume, et les titres de Tree News (flux gratuit, sans clé).
 # Envoie une notification de l'app quand un marché bouge fort ET qu'une news y est associée : une dépêche, ou (hors BTC et ETH) un titre qui cite
 # ce marché sans se contenter de commenter le prix, publiés dans les dix minutes avant le mouvement ou les trois minutes après. Sans news, pas d'alerte.
+# Une même news n'est jamais envoyée deux fois : une relance ou un autre marché qui bouge ensuite ne part que si une autre news y est associée.
 # Mouvement fort, pour le BTC : au moins FAST % en une minute, ou au moins SLOW % en cinq minutes. Pour les autres marchés, ces seuils sont multipliés
 # par leur volatilité habituelle comparée à celle du BTC. Un quart d'heure de silence par marché et par sens ensuite, avec une seule relance si le
 # mouvement s'accentue. Quand tout le marché bouge ensemble, une seule notification.
@@ -129,9 +130,17 @@ def assoc(h, coin):
     return h[0] == 1 or (coin not in STRICT and alias(coin) in h[3] and not COMMENT.search(h[2]))
 def alias(coin): return coin[1:] if len(coin) > 1 and coin[0] == "k" and coin[1:].isupper() else coin.upper()   # kPEPE sur Hyperliquid = PEPE dans les titres
 
+def same(a, b):
+    """Deux titres disent-ils la même chose ? Même texte, ou au moins 60 % des mots du plus court en commun (la même dépêche reprise avec une variante)."""
+    if a == b: return True
+    A, B = set(re.findall(r"[A-Z0-9$]{4,}", a.upper())), set(re.findall(r"[A-Z0-9$]{4,}", b.upper())); n = min(len(A), len(B))
+    return n >= 4 and len(A & B) / n >= 0.6
+
 class News:
-    """Garde les titres récents. add() range un message du flux ; recent() rend le titre à joindre à une alerte."""
-    def __init__(self): self.items = deque(maxlen=400); self.ids = deque(maxlen=3000); self.n = 0
+    """Garde les titres récents. add() range un message du flux ; recent() rend la news associée à un mouvement ; use() note qu'elle a été envoyée : une même news n'est jamais envoyée deux fois."""
+    def __init__(self): self.items = deque(maxlen=400); self.ids = deque(maxlen=3000); self.n = 0; self.used = deque(maxlen=100)
+    def use(self, x): self.used.append(x[3])
+    def sent(self, x): return any(same(x[3], u) for u in self.used)
     def add(self, d, now):
         h = headline(d)
         if not h: return None
@@ -140,7 +149,7 @@ class News:
         t = d.get("time"); ts = t / 1000 if isinstance(t, (int, float)) and not isinstance(t, bool) and abs(t / 1000 - now) < 3600 else now
         self.ids.append(k); x = (ts,) + h; self.items.append(x); self.n += 1; return x
     def recent(self, now, coin="BTC"):
-        ok = [x for x in self.items if -30 <= now - x[0] <= RECENT and assoc(x[1:], coin)]
+        ok = [x for x in self.items if -30 <= now - x[0] <= RECENT and assoc(x[1:], coin) and not self.sent(x)]
         return max(ok, key=lambda x: (alias(coin) in x[4], x[1] == 1, x[0])) if ok else None   # un titre qui cite ce marché d'abord, puis une dépêche, puis le plus récent
 
 def ago(s): return "à l'instant" if s < 20 else "il y a %d s" % s if s < 90 else "il y a %d min" % round(s / 60)
@@ -243,6 +252,7 @@ async def watch(until):
                         h = news.add(d, now)
                         if not h: continue
                         if h[1] == 1: print("News : %s - %s" % (h[2], h[3]), flush=True)
+                        if news.sent(h): continue   # reprise d'une news déjà envoyée
                         for x in [x for x, (_, t) in pending.items() if now - t > AFTER]: pending.pop(x)
                         ready = [c for c in pending if now - h[0] <= RECENT and assoc(h[1:], c)]   # des mouvements attendaient leur news : elle arrive, l'alerte part (une seule, pour le marché le plus concerné)
                         who = [c for c, (end, _) in hot.items() if now <= end and now - h[0] <= RECENT and assoc(h[1:], c)]
@@ -250,12 +260,12 @@ async def watch(until):
                             c = max(ready, key=lambda c: (alias(c) in h[4], abs(pending[c][0]["pct"]) / mk.det[c].fast)); a, t = pending[c]
                             for x in ready: pending.pop(x, None)
                             for x in who: hot.pop(x, None)
-                            title, body = text(a, h, now, now - t); mk.log.append(now); hot[c] = (now + AFTER, title.split(" : ")[0].split(" en ")[0])
+                            title, body = text(a, h, now, now - t); mk.log.append(now); hot[c] = (now + AFTER, title.split(" : ")[0].split(" en ")[0]); news.use(h)
                             k = await loop.run_in_executor(None, send, title, body, c); print("Prix : %s - %s - envoyée à %d appareil(s), %d s après le mouvement" % (title, body.replace("\n", " / "), k, now - t), flush=True)
                         elif who:
                             c = max(who, key=lambda c: (alias(c) in h[4], hot[c][0])); label = hot[c][1]
                             for x in who: hot.pop(x, None)
-                            k = await loop.run_in_executor(None, send, "%s, après %s" % (h[2], label), h[3], c); print("News : %s - %s - envoyé à %d appareil(s) après %s" % (h[2], h[3], k, label), flush=True)
+                            news.use(h); k = await loop.run_in_executor(None, send, "%s, après %s" % (h[2], label), h[3], c); print("News : %s - %s - envoyé à %d appareil(s) après %s" % (h[2], h[3], k, label), flush=True)
                         if now - told > 1800: told = now; print("News : %d titres retenus depuis le départ" % news.n, flush=True)
             except Exception as e:
                 if time.time() < until: print("News : flux coupé (%s), reconnexion dans %d s" % (type(e).__name__, wait), flush=True); await asyncio.sleep(wait); wait = min(60, wait * 2)
@@ -284,7 +294,7 @@ async def watch(until):
                         if a and not news.recent(now, c):   # pas de news associée : pas d'alerte, sauf si la news arrive dans les 3 minutes
                             mk.log.pop(); pending[c] = (a, now); print("Prix : %s - gardée 3 minutes en attente d'une news associée" % text(a)[0], flush=True); a = None
                         if a:
-                            pending.pop(c, None); title, body = text(a, news.recent(now, c), now); hot[c] = (now + AFTER, title.split(" : ")[0].split(" en ")[0])
+                            pending.pop(c, None); nw = news.recent(now, c); title, body = text(a, nw, now); hot[c] = (now + AFTER, title.split(" : ")[0].split(" en ")[0]); news.use(nw)
                             n = await loop.run_in_executor(None, send, title, body, c)
                             print("Prix : %s - %s - envoyée à %d appareil(s) en %.1f s" % (title, body.replace("\n", " / "), n, time.time() - now), flush=True)
                             save(); saved = now
