@@ -9,7 +9,7 @@ self.addEventListener("notificationclick", e => {
   e.notification.close();
   const url = new URL(e.notification.data?.url || "./#trades", self.registration.scope).href;
   e.waitUntil(self.clients.matchAll({ type: "window", includeUncontrolled: true }).then(l => {
-    for (const c of l) if ("focus" in c) { if (c.navigate) c.navigate(url).catch(() => {}); return c.focus() }
+    for (const c of l) if ("focus" in c) { c.postMessage({ open: new URL(url).hash }); return c.focus() }   // app déjà ouverte : elle change d'écran elle-même, sans se recharger
     return self.clients.openWindow(url);
   }));
 });

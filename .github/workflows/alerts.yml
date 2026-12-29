@@ -1,5 +1,6 @@
 name: Alertes traders
 # Surveillance en continu : chaque exécution vérifie les traders toutes les minutes pendant 55 minutes, puis lance la suivante.
+# En parallèle, tools/price.py suit le prix du BTC en direct et prévient dès un gros mouvement.
 # Le déclenchement horaire ne sert que de filet de sécurité si la chaîne s'interrompt (GitHub le retarde souvent de plusieurs heures).
 on:
   schedule:
@@ -46,10 +47,14 @@ jobs:
           fin=$(( $(date +%s) + MINUTES * 60 ))
           python tools/alerts.py          # un échec au premier passage (clé absente ou fausse) arrête tout
           export TEST=false
+          python tools/price.py &         # prix du BTC en direct, en parallèle : notification dès un gros mouvement
+          prix=$!
           while [ $(( $(date +%s) + 60 )) -lt $fin ]; do
             sleep $(( 60 - $(date +%s) % 60 ))
             python tools/alerts.py || echo "Passage en erreur, nouvel essai dans une minute."
           done
+          kill $prix 2>/dev/null || true
+          wait $prix 2>/dev/null || true
       - name: Lance l'exécution suivante
         env:
           GH_TOKEN: ${{ github.token }}

@@ -1028,8 +1028,13 @@ async function linkAccount(d) {
 
 // ---------- gestes ----------
 function go(h) { if (route() === h) render(true); else location.hash = h }
+function btcLink() {   // la notification « gros mouvement du BTC » ouvre #ordre:BTC : on passe le ticket sur BTC, rien d'autre n'est accepté
+  if (location.hash !== "#ordre:BTC") return; history.replaceState(null, "", "#ordre"); scroll.ordre = 0; ticket.src = "";
+  if (ticket.coin !== "BTC") Object.assign(ticket, { coin: "BTC", px: "", trig: "", tp: "", sl: "", s0: "", s1: "", lev: "", size: "", pct: 0, act: "" }), store.set("coin", "BTC"), aad = null, grp = 0, book2 = { coin: "", b: [], a: [], t: 0 }, tape = { coin: "", l: [] };
+}
 function enter() { const r = route(); feeds(); if (r === "compte" || r === "ordre" || r === "reglages") loadMe(!me.t || Date.now() - me.t > 6e4); if (r === "ordre") selectCoin(ticket.coin); else if (r === "choix") openPicker(); }
-addEventListener("hashchange", () => { closeSheet(); render(true); enter() });
+addEventListener("hashchange", () => { btcLink(); closeSheet(); render(true); enter() });
+if ("serviceWorker" in navigator) navigator.serviceWorker.addEventListener("message", e => { if (e.data?.open === "#ordre:BTC" || e.data?.open === "#trades") { if (location.hash === e.data.open) return; location.hash = e.data.open } });   // notification touchée alors que l'app est déjà ouverte
 $("refresh").onclick = () => { const r = route(); if (r === "compte" || r === "reglages") { softT = 0; loadMe(true) } else if (r === "choix") { mkErr = ""; cur().mk = {}; stamp(); openPicker() } else if (r === "ordre") { delete cur().mk[dexOf(ticket.coin)]; selectCoin(ticket.coin) } else { refreshPos(); refreshFills() } };
 function setFav(c) { favs = favs.includes(c) ? favs.filter(x => x !== c) : [...favs, c]; store.set("favs", favs) }
 $("view").addEventListener("click", e => {
@@ -1202,10 +1207,10 @@ async function pushToggle() {
 const pushBox = () => {
   if (!push.can) return `<p class="note">Pour recevoir les alertes en notification, installe l'app sur l'écran d'accueil (Partager, puis « Sur l'écran d'accueil ») et ouvre-la depuis son icône.</p>`;
   const err = push.err ? `<br><span class="short">${esc(push.err)}</span>` : "", sentAt = store.get("pushT", 0);
-  if (push.on) return `<p class="note">Notifications activées sur cet appareil. Appareil enregistré le ${dhm(store.get("pushOk", 0))}. <button class="txt" id="pushbtn">Désactiver</button>${err}</p>`;
+  if (push.on) return `<p class="note">Notifications activées sur cet appareil : trades des traders suivis, bascule de la majorité, et gros mouvement du BTC (1,5 % en une minute ou 2,5 % en cinq minutes, détecté en direct). Appareil enregistré le ${dhm(store.get("pushOk", 0))}. <button class="txt" id="pushbtn">Désactiver</button>${err}</p>`;
   if (push.link) return `<p class="note">${sentAt ? `Demande ouverte le ${dhm(sentAt)}. Si tu as bien touché « Create » sur GitHub, la notification « Notifications activées » arrive en une à deux minutes et cet écran se met à jour.` : "Dernière étape : enregistre cet iPhone auprès de la tâche d'alertes. Le lien ouvre GitHub avec une demande déjà remplie (connecte-toi si GitHub le demande) : touche « Create » sans rien modifier, puis reviens ici."}
     <a class="txt" id="pushgh" href="${esc(push.link)}" target="_blank" rel="noopener">${sentAt ? "Rouvrir la demande GitHub" : "Enregistrer sur GitHub"}</a> · <button class="txt" id="pushbtn">Annuler</button>${err}</p>`;
-  return `<p class="note">Reçois une notification à chaque nouveau trade des traders suivis. <button class="txt" id="pushbtn">Activer les notifications</button>${err}</p>`;
+  return `<p class="note">Reçois une notification à chaque nouveau trade des traders suivis, et dès que le BTC bouge fort (1,5 % en une minute ou 2,5 % en cinq minutes). <button class="txt" id="pushbtn">Activer les notifications</button>${err}</p>`;
 };
 
 // ---------- verrou Face ID ----------
@@ -1274,7 +1279,7 @@ let n10 = 0;
 setInterval(() => { if (!document.hidden && cfg.addr && ["compte", "ordre"].includes(route())) loadMe(++n10 % 6 === 0) }, 1e4);   // compte toutes les 10 secondes
 document.addEventListener("visibilitychange", () => { if (document.hidden) return; enter(); if (!ownRoutes.includes(route()) && Date.now() - posT > 15e3) { refreshPos(); if (fillsT) refreshFills() } });
 
-lockInit(); render(true); enter(); pushInit();
+btcLink(); lockInit(); render(true); enter(); pushInit();
 fetch(LINKS).then(r => r.json()).then(j => { store.set("links", j.liens || []); buildTraders(j.liens || []) }).catch(() => {})
   .finally(async () => { if (ownRoutes.includes(route())) await new Promise(r => setTimeout(r, 4e3));   // ton compte d'abord, le suivi des traders ensuite
     await refreshPos(); await refreshFills(); scanDexs().catch(() => {}) });
