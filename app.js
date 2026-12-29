@@ -1207,10 +1207,10 @@ async function pushToggle() {
 const pushBox = () => {
   if (!push.can) return `<p class="note">Pour recevoir les alertes en notification, installe l'app sur l'écran d'accueil (Partager, puis « Sur l'écran d'accueil ») et ouvre-la depuis son icône.</p>`;
   const err = push.err ? `<br><span class="short">${esc(push.err)}</span>` : "", sentAt = store.get("pushT", 0);
-  if (push.on) return `<p class="note">Notifications activées sur cet appareil : trades des traders suivis, bascule de la majorité, et gros mouvement en direct sur les marchés à fort volume (BTC, ETH, SOL, HYPE, ZEC, PUMP…), avec le titre Tree News qui l'explique quand il y en a un. Appareil enregistré le ${dhm(store.get("pushOk", 0))}. <button class="txt" id="pushbtn">Désactiver</button>${err}</p>`;
+  if (push.on) return `<p class="note">Notifications activées sur cet appareil : trades des traders suivis, bascule de la majorité, et gros mouvement accompagné d'une news (Tree News en direct) sur les marchés à fort volume : BTC, ETH, SOL, HYPE, ZEC, PUMP… Sans news associée, pas d'alerte. Appareil enregistré le ${dhm(store.get("pushOk", 0))}. <button class="txt" id="pushbtn">Désactiver</button>${err}</p>`;
   if (push.link) return `<p class="note">${sentAt ? `Demande ouverte le ${dhm(sentAt)}. Si tu as bien touché « Create » sur GitHub, la notification « Notifications activées » arrive en une à deux minutes et cet écran se met à jour.` : "Dernière étape : enregistre cet iPhone auprès de la tâche d'alertes. Le lien ouvre GitHub avec une demande déjà remplie (connecte-toi si GitHub le demande) : touche « Create » sans rien modifier, puis reviens ici."}
     <a class="txt" id="pushgh" href="${esc(push.link)}" target="_blank" rel="noopener">${sentAt ? "Rouvrir la demande GitHub" : "Enregistrer sur GitHub"}</a> · <button class="txt" id="pushbtn">Annuler</button>${err}</p>`;
-  return `<p class="note">Reçois une notification à chaque nouveau trade des traders suivis, et dès qu'un marché à fort volume bouge fort (BTC, ETH, SOL, HYPE, ZEC, PUMP…). <button class="txt" id="pushbtn">Activer les notifications</button>${err}</p>`;
+  return `<p class="note">Reçois une notification à chaque nouveau trade des traders suivis, et dès qu'un marché à fort volume bouge fort sur une news (BTC, ETH, SOL, HYPE, ZEC, PUMP…). <button class="txt" id="pushbtn">Activer les notifications</button>${err}</p>`;
 };
 
 // ---------- verrou Face ID ----------

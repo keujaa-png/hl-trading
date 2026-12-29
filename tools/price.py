@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-# Surveille en continu (flux en direct d'Hyperliquid) le prix des marchés où il y a du volume et envoie une notification de l'app
-# dès que l'un d'eux bouge fort. Pour le BTC : au moins FAST % en une minute, ou au moins SLOW % en cinq minutes. Pour les autres
-# marchés, ces seuils sont multipliés par leur volatilité habituelle comparée à celle du BTC. Un quart d'heure de silence par marché
-# et par sens ensuite, avec une seule relance si le mouvement s'accentue. Quand tout le marché bouge ensemble, une seule notification.
-# Rien de récurrent : quand une dépêche publie une statistique économique ou une décision de taux (CPI, emploi, Fed…), les alertes de prix sont
-# suspendues 30 minutes et ces titres ne sont jamais retenus.
-# Reçoit aussi les titres de Tree News en direct (flux gratuit, sans clé) : le dernier titre récent est joint à l'alerte, en préférant
-# ceux qui parlent du marché concerné et les dépêches ; un tel titre qui tombe dans les trois minutes après une alerte part dans une
-# seconde notification.
+# Surveille en continu (flux en direct d'Hyperliquid) le prix des marchés où il y a du volume, et les titres de Tree News (flux gratuit, sans clé).
+# Envoie une notification de l'app quand un marché bouge fort ET qu'une news y est associée : une dépêche, ou (hors BTC et ETH) un titre qui cite
+# ce marché sans se contenter de commenter le prix, publiés dans les dix minutes avant le mouvement ou les trois minutes après. Sans news, pas d'alerte.
+# Mouvement fort, pour le BTC : au moins FAST % en une minute, ou au moins SLOW % en cinq minutes. Pour les autres marchés, ces seuils sont multipliés
+# par leur volatilité habituelle comparée à celle du BTC. Un quart d'heure de silence par marché et par sens ensuite, avec une seule relance si le
+# mouvement s'accentue. Quand tout le marché bouge ensemble, une seule notification.
+# Rien de récurrent : quand une dépêche publie une statistique économique ou une décision de taux (CPI, emploi, Fed…), les alertes sont suspendues
+# 30 minutes et ces titres ne sont jamais retenus.
 # Tourne en arrière-plan pendant toute l'exécution de la tâche « Alertes traders ». Les appareils abonnés sont lus dans state/push_state.json, tenu à jour par tools/alerts.py.
 import asyncio, json, os, re, sys, time, urllib.request
 from collections import deque
@@ -31,8 +30,10 @@ WIRES = ("Terminal", "Bloomberg")   # sources de dépêches du flux, retenues si
 MACRO = re.compile(r"\b(CPI|PPI|PCE|NFP|NON-?FARM|PAYROLLS?|JOBLESS CLAIMS|UNEMPLOYMENT RATE|GDP|RETAIL SALES|ISM|PMI|JOLTS|CONSUMER (PRICES?|SENTIMENT|CONFIDENCE)|PRODUCER PRICES?|INFLATION (RATE|DATA|REPORT)|FOMC|RATE DECISION|(FED|ECB|BOJ|BOE|PBOC) (RAISES|HIKES|CUTS|LOWERS|HOLDS|LEAVES|KEEPS|MAINTAINS)|(RAISES|HIKES|CUTS|LOWERS|HOLDS|LEAVES|KEEPS) (INTEREST )?RATES?)\b", re.I)   # statistiques économiques et décisions de taux, publiées à heure fixe : jamais retenues
 MUTE = 30 * 60                 # après une telle publication, annoncée par une dépêche : aucune alerte de prix pendant 30 minutes, sur aucun marché
 SLOT, HOLD = 45, 4             # ces publications tombent à l'heure pile ou à la demie : une alerte dans les 45 secondes qui suivent attend 4 secondes de voir si une dépêche l'explique
-RECENT = 10 * 60               # un titre de moins de 10 minutes est joint à l'alerte de prix
-AFTER = 3 * 60                 # un titre publié dans les 3 minutes après une alerte part en seconde notification
+STRICT = {"BTC", "ETH"}        # marchés dont tout le monde parle en permanence : seule une dépêche compte comme news associée
+COMMENT = re.compile(r"\b(price|prices|falls?|fell|drops?|dropped|plunges?|plummets?|slides?|slips?|sinks?|sank|crash(es|ed)?|tumbles?|dips?|surges?|soars?|jumps?|rall(y|ies|ied)|spikes?|climbs?|rebounds?|reclaims?|recovers?|liquidat\w*|sell-?off|all-time high)\b|[+-]\d+(\.\d+)? ?%|\b\d+(\.\d+)? ?% (up|down|gain|drop|loss)", re.I)   # un titre qui commente le prix raconte le mouvement, il ne l'explique pas
+RECENT = 10 * 60               # news associée : publiée dans les 10 minutes avant le mouvement…
+AFTER = 3 * 60                 # … ou dans les 3 minutes après (l'alerte part alors à l'arrivée de la news)
 
 class Detector:
     """Un marché. Reçoit ses prix un par un ; rend une alerte (dict) quand le mouvement dépasse un seuil, sinon None. k : volatilité comparée au BTC."""
@@ -123,10 +124,9 @@ def parse(d):
     if txt.upper().startswith(name.upper() + ": "): txt = txt[len(name) + 2:].strip()   # « THE BLOCK: … » publié par le compte The Block
     return (rank, name, txt, coins) if txt else None
 
-def fits(h, coin):
-    """Ce titre peut-il accompagner une alerte sur ce marché ? Pour le BTC : dépêche, ou média qui en parle. Pour un autre marché : titre qui le cite, ou dépêche."""
-    return h[0] == 1 or (h[0] == 2 if coin == "BTC" else alias(coin) in h[3])
-def late(h, coin): return h[0] == 1 or (coin != "BTC" and alias(coin) in h[3])   # ce qui vaut une seconde notification après une alerte : une dépêche, ou un titre qui cite ce marché (pour le BTC, trop d'articles en parlent)
+def assoc(h, coin):
+    """Ce titre est-il une news associée à un mouvement de ce marché ? Une dépêche l'est toujours. Hors BTC et ETH, un titre qui cite le marché aussi, sauf s'il ne fait que commenter le prix."""
+    return h[0] == 1 or (coin not in STRICT and alias(coin) in h[3] and not COMMENT.search(h[2]))
 def alias(coin): return coin[1:] if len(coin) > 1 and coin[0] == "k" and coin[1:].isupper() else coin.upper()   # kPEPE sur Hyperliquid = PEPE dans les titres
 
 class News:
@@ -140,22 +140,20 @@ class News:
         t = d.get("time"); ts = t / 1000 if isinstance(t, (int, float)) and not isinstance(t, bool) and abs(t / 1000 - now) < 3600 else now
         self.ids.append(k); x = (ts,) + h; self.items.append(x); self.n += 1; return x
     def recent(self, now, coin="BTC"):
-        ok = [x for x in self.items if -30 <= now - x[0] <= RECENT and fits(x[1:], coin)]
-        if not ok: return None
-        if coin == "BTC": return max(ok, key=lambda x: (-x[1], x[0]))   # une dépêche d'abord, sinon le titre le plus récent
-        return max(ok, key=lambda x: (alias(coin) in x[4], x[1] == 1, x[0]))   # un titre qui cite ce marché d'abord
+        ok = [x for x in self.items if -30 <= now - x[0] <= RECENT and assoc(x[1:], coin)]
+        return max(ok, key=lambda x: (alias(coin) in x[4], x[1] == 1, x[0])) if ok else None   # un titre qui cite ce marché d'abord, puis une dépêche, puis le plus récent
 
 def ago(s): return "à l'instant" if s < 20 else "il y a %d s" % s if s < 90 else "il y a %d min" % round(s / 60)
 def usd(x): return "{:,.0f}".format(x).replace(",", " ") if x >= 1000 else ("%.2f" % x if x >= 10 else "%.4g" % x).replace(".", ",")
 def dur(s): return "%d s" % s if s < 90 else "%d min" % round(s / 60)
 def pc(x): return ("+" if x > 0 else "−") + ("%.1f" % abs(x)).replace(".", ",") + " %"
-def text(a, news=None, now=None):
-    coin = a.get("coin", "BTC"); end = ""
+def text(a, news=None, now=None, since=0):   # since : secondes écoulées depuis le mouvement, quand l'alerte a attendu sa news
+    coin = a.get("coin", "BTC"); end = ""; pre = "Il y a %s : " % dur(round(since)) if since >= 20 else ""
     if a.get("others"): end += "\nAussi : " + ", ".join("%s %s" % (c, pc(m)) for c, m in a["others"])
     if news: end += "\n%s, %s : %s" % (news[2], ago(max(0, round(now - news[0]))), news[3])
     if not end: end = " Touche pour ouvrir le ticket."
-    if a["kind"] == "more": return "%s %s : le mouvement s'accentue" % (coin, pc(a["pct"])), "%s $, parti de %s $.%s" % (usd(a["px"]), usd(a["from"]), end)
-    return "%s %s en %s" % (coin, pc(a["pct"]), dur(a["secs"])), "%s $, contre %s $ %s plus tôt.%s" % (usd(a["px"]), usd(a["from"]), dur(a["secs"]), end)
+    if a["kind"] == "more": return "%s %s : le mouvement s'accentue" % (coin, pc(a["pct"])), "%s%s $, parti de %s $.%s" % (pre, usd(a["px"]), usd(a["from"]), end)
+    return "%s %s en %s" % (coin, pc(a["pct"]), dur(a["secs"])), "%s%s $, contre %s $ %s plus tôt.%s" % (pre, usd(a["px"]), usd(a["from"]), dur(a["secs"]), end)
 
 def send(title, body, coin="BTC"):
     from pywebpush import webpush
@@ -222,6 +220,7 @@ async def watch(until):
             for c, d in mk.det.items(): d.fast, d.slow, d.more = FAST * ks[c], SLOW * ks[c], MORE * ks[c]
             show(); save(); return
     mute = [0.0, ""]   # aucune alerte de prix jusqu'à cette heure, et la dépêche qui l'a décidé
+    pending = {}   # marché -> (alerte, heure) : mouvement détecté sans news associée, gardé 3 minutes au cas où elle arrive
     back = 1; beat = 0; saved = 0; news = News(); hot = {}   # hot : marché -> (seconde notification possible jusqu'à cette heure, titre de l'alerte)
     async def titles(http):   # reçoit les titres en continu ; un titre qui arrive juste après une alerte de prix part en seconde notification
         wait = 1; told = time.time()
@@ -239,13 +238,21 @@ async def watch(until):
                         now = time.time()
                         if macro(d):
                             t = d.get("time"); age = now - t / 1000 if isinstance(t, (int, float)) and not isinstance(t, bool) else 0
-                            if age < 120: mute[0] = now + MUTE; mute[1] = parse(d)[2][:80]; hot.clear(); print("News : publication à heure fixe (%s) - alertes de prix suspendues %d minutes" % (mute[1], MUTE // 60), flush=True)
+                            if age < 120: mute[0] = now + MUTE; mute[1] = parse(d)[2][:80]; hot.clear(); pending.clear(); print("News : publication à heure fixe (%s) - alertes de prix suspendues %d minutes" % (mute[1], MUTE // 60), flush=True)
                             continue
                         h = news.add(d, now)
                         if not h: continue
                         if h[1] == 1: print("News : %s - %s" % (h[2], h[3]), flush=True)
-                        who = [c for c, (end, _) in hot.items() if now <= end and now - h[0] <= RECENT and late(h[1:], c)]
-                        if who:
+                        for x in [x for x, (_, t) in pending.items() if now - t > AFTER]: pending.pop(x)
+                        ready = [c for c in pending if now - h[0] <= RECENT and assoc(h[1:], c)]   # des mouvements attendaient leur news : elle arrive, l'alerte part (une seule, pour le marché le plus concerné)
+                        who = [c for c, (end, _) in hot.items() if now <= end and now - h[0] <= RECENT and assoc(h[1:], c)]
+                        if ready:
+                            c = max(ready, key=lambda c: (alias(c) in h[4], abs(pending[c][0]["pct"]) / mk.det[c].fast)); a, t = pending[c]
+                            for x in ready: pending.pop(x, None)
+                            for x in who: hot.pop(x, None)
+                            title, body = text(a, h, now, now - t); mk.log.append(now); hot[c] = (now + AFTER, title.split(" : ")[0].split(" en ")[0])
+                            k = await loop.run_in_executor(None, send, title, body, c); print("Prix : %s - %s - envoyée à %d appareil(s), %d s après le mouvement" % (title, body.replace("\n", " / "), k, now - t), flush=True)
+                        elif who:
                             c = max(who, key=lambda c: (alias(c) in h[4], hot[c][0])); label = hot[c][1]
                             for x in who: hot.pop(x, None)
                             k = await loop.run_in_executor(None, send, "%s, après %s" % (h[2], label), h[3], c); print("News : %s - %s - envoyé à %d appareil(s) après %s" % (h[2], h[3], k, label), flush=True)
@@ -273,9 +280,11 @@ async def watch(until):
                         a = mk.feed(c, now, px)
                         if a and now >= mute[0] and now % 1800 < SLOT: await asyncio.sleep(HOLD)   # juste après l'heure pile ou la demie : laisse à la dépêche le temps d'arriver
                         if a and time.time() < mute[0]:
-                            mk.log.pop(); print("Prix : %s - non envoyée, publication à heure fixe (%s)" % (text(a)[0], mute[1]), flush=True); a = None; save(); saved = now
+                            mk.log.pop(); pending.pop(c, None); print("Prix : %s - non envoyée, publication à heure fixe (%s)" % (text(a)[0], mute[1]), flush=True); a = None; save(); saved = now
+                        if a and not news.recent(now, c):   # pas de news associée : pas d'alerte, sauf si la news arrive dans les 3 minutes
+                            mk.log.pop(); pending[c] = (a, now); print("Prix : %s - gardée 3 minutes en attente d'une news associée" % text(a)[0], flush=True); a = None
                         if a:
-                            title, body = text(a, news.recent(now, c), now); hot[c] = (now + AFTER, title.split(" : ")[0].split(" en ")[0])
+                            pending.pop(c, None); title, body = text(a, news.recent(now, c), now); hot[c] = (now + AFTER, title.split(" : ")[0].split(" en ")[0])
                             n = await loop.run_in_executor(None, send, title, body, c)
                             print("Prix : %s - %s - envoyée à %d appareil(s) en %.1f s" % (title, body.replace("\n", " / "), n, time.time() - now), flush=True)
                             save(); saved = now
