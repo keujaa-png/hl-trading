@@ -766,13 +766,8 @@ function vTrades() {
   let d = "";
   const rows = l.map(e => { const x = new Date(e.t).toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long" }), h = x !== d ? `<p class="day">${x[0].toUpperCase() + x.slice(1)}</p>` : ""; d = x; return h + tradeRow(e) }).join("");
   return `<h1>${n ? `${n} ${n > 1 ? "nouveaux trades" : "nouveau trade"} en 24 h` : load ? "Nouveaux trades" : "Aucun nouveau trade en 24 h"}</h1>
-  <p class="mut">Positions ouvertes, retournées ou renforcées d'un coup d'au moins ${Math.round(A_PCT * 100)} % du compte du trader (${usd(A_MIN)} au minimum), encore ouvertes aujourd'hui. Les réductions et les clôtures ne sont pas listées.</p>
-  ${stats.d?.eq ? "" : `<p class="mut">Seuils en cours de lecture : la liste se remplit dès qu'ils sont connus.</p>`}
   ${pushBox()}
-  ${load ? `<p class="mut">Lecture des ordres : ${fillsReady} comptes sur ${total}</p>` : ""}
-  ${rows || (load ? "" : `<p class="empty">Rien pour l'instant. Les nouveaux trades s'ajoutent ici au fil des jours.</p>`)}
-  ${gone ? `<p class="mut">${gone > 1 ? `${gone} alertes retirées : leurs positions ont été refermées depuis.` : "1 alerte retirée : sa position a été refermée depuis."} Elles restent sur la fiche du trader.</p>` : ""}
-  ${partial.size ? `<p class="mut">Un trader passe trop d'ordres pour être lu en entier : ses trades peuvent être incomplets.</p>` : ""}`;
+  ${rows}`;
 }
 function vMarkets() {
   const l = byMarket().slice(0, 40);
@@ -1205,12 +1200,12 @@ async function pushToggle() {
   push.busy = false; render(true);
 }
 const pushBox = () => {
-  if (!push.can) return `<p class="note">Pour recevoir les alertes en notification, installe l'app sur l'écran d'accueil (Partager, puis « Sur l'écran d'accueil ») et ouvre-la depuis son icône.</p>`;
+  if (!push.can) return `<p class="note">Notifications : installe l'app sur l'écran d'accueil.</p>`;
   const err = push.err ? `<br><span class="short">${esc(push.err)}</span>` : "", sentAt = store.get("pushT", 0);
-  if (push.on) return `<p class="note">Notifications activées sur cet appareil : trades des traders suivis, bascule de la majorité, et gros mouvement accompagné d'une news (Tree News en direct) sur les marchés à fort volume : BTC, ETH, SOL, HYPE, ZEC, PUMP… Sans news associée, pas d'alerte. Appareil enregistré le ${dhm(store.get("pushOk", 0))}. <button class="txt" id="pushbtn">Désactiver</button>${err}</p>`;
-  if (push.link) return `<p class="note">${sentAt ? `Demande ouverte le ${dhm(sentAt)}. Si tu as bien touché « Create » sur GitHub, la notification « Notifications activées » arrive en une à deux minutes et cet écran se met à jour.` : "Dernière étape : enregistre cet iPhone auprès de la tâche d'alertes. Le lien ouvre GitHub avec une demande déjà remplie (connecte-toi si GitHub le demande) : touche « Create » sans rien modifier, puis reviens ici."}
+  if (push.on) return `<p class="note"><button class="txt" id="pushbtn">Désactiver les notifications</button>${err}</p>`;
+  if (push.link) return `<p class="note">
     <a class="txt" id="pushgh" href="${esc(push.link)}" target="_blank" rel="noopener">${sentAt ? "Rouvrir la demande GitHub" : "Enregistrer sur GitHub"}</a> · <button class="txt" id="pushbtn">Annuler</button>${err}</p>`;
-  return `<p class="note">Reçois une notification à chaque nouveau trade des traders suivis, et dès qu'un marché à fort volume bouge fort sur une news (BTC, ETH, SOL, HYPE, ZEC, PUMP…). <button class="txt" id="pushbtn">Activer les notifications</button>${err}</p>`;
+  return `<p class="note"><button class="txt" id="pushbtn">Activer les notifications</button>${err}</p>`;
 };
 
 // ---------- verrou Face ID ----------
