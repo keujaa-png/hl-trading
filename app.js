@@ -734,7 +734,7 @@ function vTraders() {
   ${ps.length ? `<div class="fly" aria-hidden="true"><i class="s" style="width:${S ? `max(2px,${100 * S / max}%)` : 0}"></i><i class="l" style="width:${L ? `max(2px,${100 * L / max}%)` : 0};grid-column:2"></i></div>
   <div class="l2"><span>${ps.slice(0, 2).map(p => `${esc(coin(p.c))} <span class="${cls(p.sz)}">${side(p.sz)}</span>`).join(", ")}${ps.length > 2 ? ` et ${ps.length - 2} de plus` : ""}</span><span class="${cls(u)}">${sgn(u)}</span></div>` : `<div class="l2"><span>Aucune position ouverte</span><span></span></div>`}</a>`).join("")}
   <h2>Ajouter un trader</h2><form id="add"><input id="addr" placeholder="Adresse 0x…" aria-label="Adresse Hyperliquid" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off"><input id="nick" placeholder="Nom (facultatif)" aria-label="Nom du trader" autocomplete="off"><p class="short" id="adderr" role="alert" hidden></p><button class="act">Suivre ce trader</button></form>
-  <p class="mut">Les ajouts restent sur ce téléphone et ne déclenchent pas d'alerte ntfy.</p>`;
+  <p class="mut">Les ajouts restent sur ce téléphone et ne déclenchent pas de notification.</p>`;
 }
 // La position d'une alerte est-elle encore ouverte ? true, false, ou null tant qu'on ne le sait pas (positions pas lues, ou lues avant le trade).
 function stillOpen(e) {
@@ -1189,10 +1189,10 @@ async function pushToggle() {
 const pushBox = () => {
   if (!push.can) return `<p class="note">Pour recevoir les alertes en notification, installe l'app sur l'écran d'accueil (Partager, puis « Sur l'écran d'accueil ») et ouvre-la depuis son icône.</p>`;
   const err = push.err ? `<br><span class="short">${esc(push.err)}</span>` : "", sentAt = store.get("pushT", 0);
-  if (push.on) return `<p class="note">Notifications activées sur cet appareil, aux mêmes seuils que ntfy. Appareil enregistré le ${dhm(store.get("pushOk", 0))}. <button class="txt" id="pushbtn">Désactiver</button>${err}</p>`;
+  if (push.on) return `<p class="note">Notifications activées sur cet appareil. Appareil enregistré le ${dhm(store.get("pushOk", 0))}. <button class="txt" id="pushbtn">Désactiver</button>${err}</p>`;
   if (push.link) return `<p class="note">${sentAt ? `Demande ouverte le ${dhm(sentAt)}. Si tu as bien touché « Create » sur GitHub, la notification « Notifications activées » arrive en une à deux minutes et cet écran se met à jour.` : "Dernière étape : enregistre cet iPhone auprès de la tâche d'alertes. Le lien ouvre GitHub avec une demande déjà remplie (connecte-toi si GitHub le demande) : touche « Create » sans rien modifier, puis reviens ici."}
     <a class="txt" id="pushgh" href="${esc(push.link)}" target="_blank" rel="noopener">${sentAt ? "Rouvrir la demande GitHub" : "Enregistrer sur GitHub"}</a> · <button class="txt" id="pushbtn">Annuler</button>${err}</p>`;
-  return `<p class="note">Reçois une notification à chaque nouveau trade, aux mêmes seuils que ntfy. <button class="txt" id="pushbtn">Activer les notifications</button>${err}</p>`;
+  return `<p class="note">Reçois une notification à chaque nouveau trade des traders suivis. <button class="txt" id="pushbtn">Activer les notifications</button>${err}</p>`;
 };
 
 // ---------- verrou Face ID ----------
