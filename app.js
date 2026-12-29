@@ -27,6 +27,16 @@ const BASE = [
   ["#21", 3000000, "0xb695651daa495f59dd2725c6fe98322d8b51a92d", []],
   ["#22", 3000000, "0x218a65e21eddeece7a9df38c6bbdd89f692b7da2", []],
   ["#23", 3000000, "0xca4903c207a0df58bf37d4bc8bbc5210726f53c8", ["0x60a3a8e25a6a57aa65f43a0bacc66c7d4b1c24ec"]],
+  ["#24", 1000000, "0xaf0fdd39e5d92499b0ed9f68693da99c0ec1e92e", []],
+  ["#25", 1000000, "0x3dc908374e11623d8eb9f07dfc7a2e5e803a54b0", []],
+  ["#26", 1000000, "0x519c721de735f7c9e6146d167852e60d60496a47", []],
+  ["#27", 1000000, "0xba5d9cc840745aeeeeedac5712e32f13ab8ea352", []],
+  ["#28", 1000000, "0xd1dd6d99c5fb5d31ff52eacce5046c7158859e85", []],
+  ["#29", 1000000, "0x47f5a6397b79deaaca5c456503e7c1a49357b942", []],
+  ["#30", 1000000, "0xfb1898bb5955fdd11704e397104c6a0e0725eb17", []],
+  ["#31", 1000000, "0xacb66d1996501bcc82a0e7819c9e041599f5efbd", []],
+  ["#32", 1000000, "0x757df2c060ec6c7ba898fa6570aa98c1f46294ba", []],
+  ["#33", 1000000, "0xa20fb0c9e04063eec5be286e9269028d966646fa", []],
   ["0x15a4", 0, "0x15a4f009bb324a3fb9e36137136b201e3fe0dfdb", ["0xf1b1a8c5f8ef0023875891c2f931acc8df28196e", "0x380b7a85ca1db98b6b11008db09454987ecd5b84"]]
 ];
 const MAIN = "https://api.hyperliquid.xyz", TEST = "https://api.hyperliquid-testnet.xyz", DAY = 864e5;
