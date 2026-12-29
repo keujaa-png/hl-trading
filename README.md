@@ -68,3 +68,5 @@ Les bibliothèques sont incluses dans le dépôt pour ne dépendre d'aucun serve
 La page n'autorise de connexions que vers api.hyperliquid.xyz et api.hyperliquid-testnet.xyz (HTTPS et WebSocket), raw.githubusercontent.com et api.github.com (pour savoir si la demande d'abonnement aux notifications a été traitée).
 
 Après une modification de `app.js`, `hl.js` ou `live.js`, augmente le numéro `?v=` dans `index.html` et en haut de `app.js` : sinon le téléphone peut garder l'ancienne version quelques minutes.
+
+Démarrage rapide : le service worker (`sw.js`) sert l'app depuis le cache de l'appareil. À chaque lancement il compare le numéro de `app.js?v=` dans `index.html` à celui du cache ; une nouvelle version est téléchargée en arrière-plan et sert au lancement suivant. Toute publication doit donc changer ce numéro, même si seul un autre fichier a changé. Le ticket s'affiche tout de suite avec la liste des marchés du dernier lancement ; aucun ordre ne part tant que la liste fraîche n'est pas arrivée.

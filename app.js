@@ -195,13 +195,16 @@ async function dexNames() { const c = cur(); return c.dex ||= (await post({ type
 const ctxOf = x => ({ mid: +(x.midPx ?? x.markPx), mark: +x.markPx, oracle: +x.oraclePx, prev: +x.prevDayPx, vol: +x.dayNtlVlm, fund: +x.funding, oi: +x.openInterest });
 async function loadMarkets(dex) {
   if (dex === "spot") return loadSpot();
-  const c = cur(), di = (await dexNames()).indexOf(dex); if (di < 0) throw new Error("dex");
+  const c = cur(), di = dex === "" ? 0 : (await dexNames()).indexOf(dex); if (di < 0) throw new Error("dex");   // le dex principal est toujours le n° 0 : pas besoin d'attendre la liste des dex
   const [meta, ctx] = await post({ type: "metaAndAssetCtxs", ...(dex ? { dex } : {}) }, 20, true, net());
   if (meta.universe.length !== ctx.length) throw new Error("marchés");
   c.mk[dex] = { t: Date.now(), list: meta.universe.map((u, i) => ({   // n° d'actif : rang sur le dex principal, 100000 + 10000 × rang du dex + rang sinon
     name: u.name, d: u.szDecimals, max: u.maxLeverage, iso: !!u.onlyIsolated || /isolated|nocross/i.test(u.marginMode || ""), off: !!u.isDelisted, id: di ? 100000 + di * 10000 + i : i, col: meta.collateralToken || 0, ...ctxOf(ctx[i]) })) };
   if (meta.collateralToken && !c.mk.spot) loadSpot().then(() => render(), () => {});
+  if (dex === "" && !cfg.testnet) store.set("mk0", c.mk[dex].list);   // gardé pour afficher le ticket tout de suite au prochain lancement
 }
+{ const l = store.get("mk0", null);   // démarrage : le ticket s'affiche avec les marchés du dernier lancement, marqués « old » ; aucun ordre ne part tant que la liste fraîche n'est pas arrivée
+  if (Array.isArray(l) && l.length && l.every(m => m && typeof m.name === "string" && Number.isInteger(m.id) && Number.isInteger(m.d))) N.false.mk[""] = { t: 0, old: true, list: l.map(m => ({ ...m, old: true })) }; }
 async function loadSpot() {   // marchés au comptant : les prix sont rapprochés par nom, leur liste n'a pas le même ordre
   const c = cur(), [meta, ctx] = await post({ type: "spotMetaAndAssetCtxs" }, 20, true, net()), by = new Map(ctx.map(x => [x.coin, x])), tk = c.tok = new Map(meta.tokens.map(t => [t.index, t]));
   c.mk.spot = { t: Date.now(), list: meta.universe.map(u => {
@@ -377,7 +380,7 @@ let ticket = { coin: store.get("coin", "BTC"), side: 1, type: "market", unit: st
 async function selectCoin(c) {
   if (c !== ticket.coin) { Object.assign(ticket, { coin: c, px: "", trig: "", tp: "", sl: "", s0: "", s1: "", lev: "", size: "", pct: 0, act: "" }); aad = null; grp = 0; book2 = { coin: "", b: [], a: [], t: 0 }; tape = { coin: "", l: [] }; store.set("coin", c) }
   const k = cur().mk[dexOf(c)];
-  if (!k || Date.now() - k.t > 6e4) { try { await loadMarkets(dexOf(c)); mkErr = market(c) ? "" : "Ce marché n'existe pas sur ce réseau." } catch { mkErr = "Hyperliquid ne répond pas. Touche Actualiser pour réessayer." } }
+  if (!k || k.old || Date.now() - k.t > 6e4) { try { await loadMarkets(dexOf(c)); mkErr = market(c) ? "" : "Ce marché n'existe pas sur ce réseau." } catch { mkErr = "Hyperliquid ne répond pas. Touche Actualiser pour réessayer." } }
   if (c === ticket.coin) { const m = market(c); if (m?.spot && !SPOT.includes(ticket.type)) ticket.type = "market"; render(true); feeds(); loadAad(); loadCandles() }
 }
 async function loadAad() {   // levier actuel et marge disponible sur ce marché
@@ -444,6 +447,7 @@ async function setLev(m, lev, cross) {
 }
 async function sendOrder(o) {
   const m = o.m;
+  if (m.old || cur().mk[dexOf(m.name)]?.old) throw stop("Marchés en cours de chargement : l'ordre n'a pas été envoyé. Réessaie dans une seconde.");
   if (!o.ro && !o.keepLev && !m.spot && !(aad && aad.coin === m.name && aad.lev === o.lev && aad.cross === o.cross)) {
     let r; try { r = await setLev(m, o.lev, o.cross) } catch { throw stop("Hyperliquid ne répond pas : l'ordre n'a pas été envoyé.") }
     if (r.status !== "ok") throw stop("Levier refusé, ordre non envoyé : " + (typeof r.response === "string" ? r.response : JSON.stringify(r.response)));
@@ -708,7 +712,7 @@ const paintPick = () => { if (route() === "choix" && $("mklist")) $("mklist").in
 async function openPicker() {
   const c = cur();
   if (Date.now() - store.get("catsT", 0) > DAY) post({ type: "perpCategories" }, 20, true).then(d => { cats = Object.fromEntries(d); store.set("cats", cats); store.set("catsT", Date.now()); paintPick() }, () => {});
-  try { for (const d of [...await dexNames(), "spot"]) if (!c.mk[d]) loadMarkets(d).then(paintPick, () => { mkErr = "Certains marchés n'ont pas pu être lus. Touche Actualiser pour réessayer."; stamp() }) } catch { mkErr = "Hyperliquid ne répond pas. Touche Actualiser pour réessayer."; stamp() }
+  try { for (const d of [...await dexNames(), "spot"]) if (!c.mk[d] || c.mk[d].old) loadMarkets(d).then(paintPick, () => { mkErr = "Certains marchés n'ont pas pu être lus. Touche Actualiser pour réessayer."; stamp() }) } catch { mkErr = "Hyperliquid ne répond pas. Touche Actualiser pour réessayer."; stamp() }
 }
 
 const tv = v => seg("tv", v, [["traders", "Par trader"], ["marches", "Par marché"]]);
