@@ -3,8 +3,9 @@
 # dès que l'un d'eux bouge fort. Pour le BTC : au moins FAST % en une minute, ou au moins SLOW % en cinq minutes. Pour les autres
 # marchés, ces seuils sont multipliés par leur volatilité habituelle comparée à celle du BTC. Un quart d'heure de silence par marché
 # et par sens ensuite, avec une seule relance si le mouvement s'accentue. Quand tout le marché bouge ensemble, une seule notification.
-# Reçoit aussi les titres de Tree News en direct (flux gratuit, sans clé), sauf les statistiques économiques et décisions de taux (CPI, emploi, Fed…) :
-# le dernier titre récent est joint à l'alerte, en préférant
+# Rien de récurrent : quand une dépêche publie une statistique économique ou une décision de taux (CPI, emploi, Fed…), les alertes de prix sont
+# suspendues 30 minutes et ces titres ne sont jamais retenus.
+# Reçoit aussi les titres de Tree News en direct (flux gratuit, sans clé) : le dernier titre récent est joint à l'alerte, en préférant
 # ceux qui parlent du marché concerné et les dépêches ; un tel titre qui tombe dans les trois minutes après une alerte part dans une
 # seconde notification.
 # Tourne en arrière-plan pendant toute l'exécution de la tâche « Alertes traders ». Les appareils abonnés sont lus dans state/push_state.json, tenu à jour par tools/alerts.py.
@@ -28,6 +29,8 @@ BREAKING = {"aggrnews": "Aggr News", "treenewsfeed": "Tree News"}   # comptes X 
 MEDIA = {"theblockco", "coindesk", "wublockchain", "lookonchain"}   # comptes X de médias : retenus pour le BTC quand ils en parlent
 WIRES = ("Terminal", "Bloomberg")   # sources de dépêches du flux, retenues si elles arrivent
 MACRO = re.compile(r"\b(CPI|PPI|PCE|NFP|NON-?FARM|PAYROLLS?|JOBLESS CLAIMS|UNEMPLOYMENT RATE|GDP|RETAIL SALES|ISM|PMI|JOLTS|CONSUMER (PRICES?|SENTIMENT|CONFIDENCE)|PRODUCER PRICES?|INFLATION (RATE|DATA|REPORT)|FOMC|RATE DECISION|(FED|ECB|BOJ|BOE|PBOC) (RAISES|HIKES|CUTS|LOWERS|HOLDS|LEAVES|KEEPS|MAINTAINS)|(RAISES|HIKES|CUTS|LOWERS|HOLDS|LEAVES|KEEPS) (INTEREST )?RATES?)\b", re.I)   # statistiques économiques et décisions de taux, publiées à heure fixe : jamais retenues
+MUTE = 30 * 60                 # après une telle publication, annoncée par une dépêche : aucune alerte de prix pendant 30 minutes, sur aucun marché
+SLOT, HOLD = 45, 4             # ces publications tombent à l'heure pile ou à la demie : une alerte dans les 45 secondes qui suivent attend 4 secondes de voir si une dépêche l'explique
 RECENT = 10 * 60               # un titre de moins de 10 minutes est joint à l'alerte de prix
 AFTER = 3 * 60                 # un titre publié dans les 3 minutes après une alerte part en seconde notification
 
@@ -87,9 +90,20 @@ class Market:
 def clean(s, n=140):
     s = re.sub(r"https?://\S+", " ", str(s)); s = "".join(c if c.isprintable() else " " for c in s); s = re.sub(r"^\s*\[[^\]]{1,4}\]\s*", "", s)
     s = " ".join(s.split()).lstrip("* ").strip(); return s[:n] + ("…" if len(s) > n else "")
+def macro(d):
+    """Ce message est-il une dépêche qui publie une statistique économique ou une décision de taux ?"""
+    h = parse(d); return bool(h and h[0] == 1 and MACRO.search(h[2]))
 def headline(d):
     """Lit un message du flux Tree News. Rend (rang, nom de la source, texte, marchés cités) ou None s'il ne nous sert pas.
     Rang 1 : dépêche. Rang 2 : média qui parle du BTC. Rang 3 : autre titre qui cite un marché."""
+    h = parse(d)
+    if not h or MACRO.search(h[2]): return None
+    rank, name, txt, coins = h
+    if re.search(r"\b(BTC|BITCOIN)\b", txt, re.I): coins.add("BTC")
+    elif rank == 2: rank = 3   # un média qui ne parle pas du BTC ne vaut que pour les marchés qu'il cite
+    if rank == 3 and not coins: return None
+    return rank, name, txt, coins
+def parse(d):
     if not isinstance(d, dict) or not isinstance(d.get("title"), str): return None
     info = d.get("info") if isinstance(d.get("info"), dict) else {}; src = d.get("source"); title = d["title"]; body = d.get("body") if isinstance(d.get("body"), str) else ""
     if info.get("isReply") or info.get("isRetweet"): return None
@@ -107,11 +121,7 @@ def headline(d):
         txt = clean(d["en"] if isinstance(d.get("en"), str) and d["en"].strip() else title); name = clean(src, 20); rank = 3
     else: return None
     if txt.upper().startswith(name.upper() + ": "): txt = txt[len(name) + 2:].strip()   # « THE BLOCK: … » publié par le compte The Block
-    if not txt or MACRO.search(txt): return None
-    if re.search(r"\b(BTC|BITCOIN)\b", txt, re.I): coins.add("BTC")
-    elif rank == 2: rank = 3   # un média qui ne parle pas du BTC ne vaut que pour les marchés qu'il cite
-    if rank == 3 and not coins: return None
-    return rank, name, txt, coins
+    return (rank, name, txt, coins) if txt else None
 
 def fits(h, coin):
     """Ce titre peut-il accompagner une alerte sur ce marché ? Pour le BTC : dépêche, ou média qui en parle. Pour un autre marché : titre qui le cite, ou dépêche."""
@@ -211,6 +221,7 @@ async def watch(until):
             ks = new; ks_t = time.time()
             for c, d in mk.det.items(): d.fast, d.slow, d.more = FAST * ks[c], SLOW * ks[c], MORE * ks[c]
             show(); save(); return
+    mute = [0.0, ""]   # aucune alerte de prix jusqu'à cette heure, et la dépêche qui l'a décidé
     back = 1; beat = 0; saved = 0; news = News(); hot = {}   # hot : marché -> (seconde notification possible jusqu'à cette heure, titre de l'alerte)
     async def titles(http):   # reçoit les titres en continu ; un titre qui arrive juste après une alerte de prix part en seconde notification
         wait = 1; told = time.time()
@@ -225,7 +236,12 @@ async def watch(until):
                         if time.time() - t0 > 60: wait = 1
                         try: d = json.loads(m.data)
                         except ValueError: continue
-                        now = time.time(); h = news.add(d, now)
+                        now = time.time()
+                        if macro(d):
+                            t = d.get("time"); age = now - t / 1000 if isinstance(t, (int, float)) and not isinstance(t, bool) else 0
+                            if age < 120: mute[0] = now + MUTE; mute[1] = parse(d)[2][:80]; hot.clear(); print("News : publication à heure fixe (%s) - alertes de prix suspendues %d minutes" % (mute[1], MUTE // 60), flush=True)
+                            continue
+                        h = news.add(d, now)
                         if not h: continue
                         if h[1] == 1: print("News : %s - %s" % (h[2], h[3]), flush=True)
                         who = [c for c, (end, _) in hot.items() if now <= end and now - h[0] <= RECENT and late(h[1:], c)]
@@ -255,6 +271,9 @@ async def watch(until):
                         if c not in mk.det or len(b) < 2 or not b[0] or not b[1]: continue
                         px = (float(b[0]["px"]) + float(b[1]["px"])) / 2
                         a = mk.feed(c, now, px)
+                        if a and now >= mute[0] and now % 1800 < SLOT: await asyncio.sleep(HOLD)   # juste après l'heure pile ou la demie : laisse à la dépêche le temps d'arriver
+                        if a and time.time() < mute[0]:
+                            mk.log.pop(); print("Prix : %s - non envoyée, publication à heure fixe (%s)" % (text(a)[0], mute[1]), flush=True); a = None; save(); saved = now
                         if a:
                             title, body = text(a, news.recent(now, c), now); hot[c] = (now + AFTER, title.split(" : ")[0].split(" en ")[0])
                             n = await loop.run_in_executor(None, send, title, body, c)
