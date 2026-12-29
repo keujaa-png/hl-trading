@@ -45,6 +45,8 @@ Win rate : la tâche « Statistiques traders » (`tools/stats.py`, une fois par 
 
 Ordres en attente : la fiche d'un trader liste ses ordres en attente de 1 M$ et plus (limites, stops, take profit), regroupés par marché et par sens, avec leur distance au prix. Ils sont publics sur Hyperliquid.
 
+Seuil d'alerte : 50 % de la valeur du compte du trader sur Hyperliquid, tous ses comptes réunis, avec un minimum de 1 M$ (`A_PCT` et `A_MIN` dans `app.js`, `PCT` et `FLOOR` dans `tools/alerts.py`, à garder identiques). La valeur des comptes est relue quatre fois par jour par la tâche « Statistiques traders » et publiée avec les win rates. Deux cas déclenchent une alerte sur un marché : une position qui atteint le seuil en partant de moins de la moitié du seuil ou après un retournement, et un renfort d'au moins le seuil en moins d'une heure sur une position déjà là. Une heure de silence par marché après une alerte. 0x15a4 garde en plus une notification à chaque mouvement.
+
 Vue d'ensemble : l'écran Traders compte les traders long, short et neutres (long ou short quand l'écart entre les longs et les shorts d'un trader dépasse 5 % de leur total et 10 k$). La tâche fait le même compte toutes les 4 minutes environ, sur les traders de `tools/watch10.py`, et envoie « Bascule : majorité long » ou « short » quand la majorité change de camp, avec au moins deux traders d'avance.
 
 ## Fichiers

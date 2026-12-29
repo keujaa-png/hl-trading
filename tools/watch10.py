@@ -65,8 +65,13 @@ else:
         start = max(int(s), now - 24*3600*1000)
     except Exception: pass
 events, errors, seen = [], 0, set()
+try: POS = dict(json.load(open(STATE)).get("pos") or {}) if len(sys.argv) <= 1 else {}   # état des positions par compte et marché : armée ou non, ajouts de la dernière heure
+except Exception: POS = {}
+try: SEUILS = json.loads(os.environ.get("SEUILS") or "{}")   # {trader: [seuil en $, valeur du compte]}, fourni par tools/alerts.py ; sinon les seuils fixes MIN
+except Exception: SEUILS = {}
+EQ = {k: float(v[1]) for k, v in SEUILS.items()}
 for label, main, subs in ACCOUNTS:
-    MIN_USD = MIN.get(label, 0)
+    MIN_USD = float(SEUILS[label][0]) if label in SEUILS else MIN.get(label, 0)
     if label in ALL_MOVES:
         sa = post({"type":"subAccounts","user":main})
         if isinstance(sa, list):
@@ -116,19 +121,26 @@ for label, main, subs in ACCOUNTS:
                     line += " Plus de position sur ce marché."
                 events.append((tot, line))
             continue
+        # Règle d'alerte, la même que dans l'app (app.js, newTrades) : sur un marché,
+        #  - « nouveau » : la position atteint le seuil en partant de moins de la moitié du seuil, ou après un retournement ;
+        #  - « renfort » : le trader ajoute en moins d'une heure au moins le seuil à une position déjà connue.
+        # Une heure de silence par marché après une alerte. L'état de chaque position est gardé d'un passage à l'autre.
         for coin, fs in by.items():
-            f0, f1 = fs[0], fs[-1]
-            pos0 = float(f0.get("startPosition", 0))
-            pos1 = float(f1.get("startPosition", 0)) + (1 if f1["side"] == "B" else -1) * float(f1["sz"])
-            ntl0 = abs(pos0) * float(f0["px"]); ntl1 = abs(pos1) * float(f1["px"])
-            flipped = pos0 * pos1 < 0 and ntl0 >= MIN_USD
-            added = (abs(pos1) - abs(pos0)) * float(f1["px"]) if pos0 * pos1 > 0 else 0.0
-            near = ntl0 < 1.05 * MIN_USD and added >= 0.25 * MIN_USD   # ended last check just under the threshold, drifted over it on price, then grew
-            if ntl1 < MIN_USD or (ntl0 >= MIN_USD and not flipped and not near): continue
-            side = "LONG" if pos1 > 0 else "SHORT"
-            want = "B" if side == "LONG" else "A"
-            leg = [f for f in fs if f["side"] == want]
-            sz = sum(float(f["sz"]) for f in leg); ntl = sum(float(f["sz"]) * float(f["px"]) for f in leg)
+            key = addr + "|" + coin; k = POS.get(key); thr = MIN_USD
+            armed = bool(k["a"]) if k else abs(float(fs[0].get("startPosition", 0))) * float(fs[0]["px"]) < thr / 2
+            adds = list(k["adds"]) if k else []; mute = k.get("mute", 0) if k else 0; fired = []; p1 = px = 0.0
+            for f in fs:
+                p0 = float(f.get("startPosition", 0)); sz = float(f["sz"]); px = float(f["px"]); p1 = p0 + (sz if f["side"] == "B" else -sz)
+                n0, n1 = abs(p0) * px, abs(p1) * px; flip = p0 * p1 < 0
+                if flip or n0 < thr / 2: armed = True
+                if flip: adds = []
+                adds = [x for x in adds if f["time"] - x[0] <= 3600e3] + [[f["time"], (abs(p1) - (0 if flip else abs(p0))) * px]]
+                grown = sum(x[1] for x in adds)
+                if armed and n1 >= thr: armed = False; fired.append(("nouveau", f, flip and n0 >= thr / 2, p0, p1, n1, 0)); adds = []; mute = f["time"] + 3600e3
+                elif not armed and f["time"] >= mute and grown >= thr: fired.append(("renfort", f, False, p0, p1, n1, grown)); adds = []; mute = f["time"] + 3600e3
+            if abs(p1) * px < 1: POS.pop(key, None)   # position refermée : elle repartira de zéro
+            else: POS[key] = {"a": int(armed), "adds": [x for x in adds if now - x[0] <= 3600e3], "mute": mute}
+            if not fired: continue
             dex = coin.split(":")[0] if ":" in coin else ""
             stt = post({"type":"clearinghouseState","user":addr, **({"dex":dex} if dex else {})})
             cur = None
@@ -136,16 +148,19 @@ for label, main, subs in ACCOUNTS:
                 for p in stt.get("assetPositions", []):
                     if p["position"]["coin"] == coin: cur = p["position"]
             who = label + " " + main[:6] + "…" + main[-4:] + ("" if kind == "principal" else " (sous-compte " + addr[:6] + "…)")
-            line = "%s : nouveau %s %s. %s exécutés à %.6g $ en moyenne, premier ordre à %s (heure de HK)." % (who, side, coin, usd(ntl), ntl / sz if sz else 0, hk(leg[0]["time"] if leg else f0["time"]))
-            if flipped: line += " Retournement : il était %s juste avant." % ("LONG" if pos0 > 0 else "SHORT")
-            if cur and abs(float(cur["szi"])) > 0:
-                cs = "LONG" if float(cur["szi"]) > 0 else "SHORT"
-                line += " Position actuelle : %s %s, entrée %s $, levier affiché %sx, liquidation %s." % (cs, usd(float(cur["positionValue"])), cur["entryPx"], cur["leverage"]["value"], (cur.get("liquidationPx") or "n/d"))
-            else:
-                line += " Position déjà refermée depuis."
-            events.append((ntl1, line))
+            for what, f, flipped, pos0, pos1, ntl1, grown in fired:
+                side = "LONG" if pos1 > 0 else "SHORT"; share = (", soit %d %% de son compte" % round(100 * ntl1 / EQ[label])) if EQ.get(label, 0) > 0 else ""
+                if what == "nouveau": line = "%s : nouveau %s %s de %s%s, vers %.6g $ à %s (heure de HK)." % (who, side, coin, usd(ntl1), share, float(f["px"]), hk(f["time"]))
+                else: line = "%s : renforce son %s %s de %s en moins d'une heure, position de %s%s, vers %.6g $ à %s (heure de HK)." % (who, side, coin, usd(grown), usd(ntl1), share, float(f["px"]), hk(f["time"]))
+                if flipped: line += " Retournement : il était %s juste avant." % ("LONG" if pos0 > 0 else "SHORT")
+                if cur and abs(float(cur["szi"])) > 0:
+                    cs = "LONG" if float(cur["szi"]) > 0 else "SHORT"
+                    line += " Position actuelle : %s %s, entrée %s $, levier affiché %sx, liquidation %s." % (cs, usd(float(cur["positionValue"])), cur["entryPx"], cur["leverage"]["value"], (cur.get("liquidationPx") or "n/d"))
+                else:
+                    line += " Position déjà refermée depuis."
+                events.append((ntl1, line))
 if len(sys.argv) <= 1:
-    try: json.dump({"last_checked_ms": now}, open(STATE, "w"))
+    try: json.dump({"last_checked_ms": now, "pos": POS}, open(STATE, "w"))
     except Exception: pass
 if errors >= 5 and not events: print("ERREUR_API")
 elif not events: print("AUCUN")

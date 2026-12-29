@@ -5,6 +5,7 @@
 # Une sortie = une suite d'exécutions qui réduisent une position sur un marché, jusqu'au prochain renfort ou au retour à zéro.
 # Elle est gagnante si le PnL réalisé, frais déduits, est positif. Les sorties de moins de 10 k$ sont ignorées.
 # Hyperliquid ne donne que les 10 000 dernières exécutions d'un compte : pour les comptes très actifs, l'historique est donc court.
+# Il publie aussi la valeur du compte de chaque trader (« eq »), relue plusieurs fois par jour : le seuil d'alerte en dépend.
 import ast, json, os, re, sys, time, urllib.error, urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -74,6 +75,22 @@ def traders():   # mêmes comptes que les alertes : la liste de tools/watch10.py
         if l.get("trader") in out and re.fullmatch("0x[0-9a-f]{40}", a) and a not in out[l["trader"]]: out[l["trader"]].append(a)
     return out
 
+def equity(tr):   # valeur du compte de chaque trader sur Hyperliquid, tous ses comptes réunis : sert au seuil d'alerte (un pourcentage du compte)
+    out = {}
+    for lab, accts in tr.items():
+        v = 0.0
+        for a in accts:
+            h = dict(hl({"type": "portfolio", "user": a}, 20)).get("day", {}).get("accountValueHistory") or []
+            if h: v += float(h[-1][1])
+        out[lab] = round(v)
+    return out
+
+def current():   # ce qui est déjà publié, pour ne remplacer que l'equity
+    n = CFG.get("stats")
+    if not n: return None
+    i = gh("/issues/%d" % n); m = re.search(r"```json\n(.*?)\n```", i.get("body") or "", re.S)
+    return json.loads(m.group(1)) if m and i["user"]["login"] == "github-actions[bot]" else None
+
 def gh(path, data=None, method=None):
     req = urllib.request.Request("https://api.github.com/repos/" + REPO + path, data=None if data is None else json.dumps(data).encode(), method=method,
                                  headers={"Accept": "application/vnd.github+json", "Authorization": "Bearer " + TOKEN, "X-GitHub-Api-Version": "2022-11-28"})
@@ -89,8 +106,14 @@ def publish(doc):
     print("Publié dans la demande n°", n)
 
 def main():
-    only = [x for x in os.environ.get("ONLY", "").split(",") if x]; out = {}
-    for lab, accts in traders().items():
+    only = [x for x in os.environ.get("ONLY", "").split(",") if x]; out = {}; tr = traders()
+    if os.environ.get("EQ_ONLY") == "true":   # passage court, plusieurs fois par jour : seule l'equity est relue
+        doc = current()
+        if doc:
+            doc["eq"] = equity(tr); doc["eq_t"] = int(time.time() * 1000)
+            print("Equity relue pour", len(doc["eq"]), "traders"); print(json.dumps(doc["eq"])) if os.environ.get("DRY") else publish(doc); return
+        print("Rien de publié pour l'instant : calcul complet.")
+    for lab, accts in tr.items():
         if only and lab not in only: continue
         ex, capped, nf = [], False, 0
         for a in accts:
@@ -98,7 +121,7 @@ def main():
         s = summary(ex, capped)
         if s: out[lab] = s
         print("%-7s %6d exécutions, %s" % (lab, nf, "%d sorties, %d %% gagnantes" % (s["n"], round(100 * s["w"] / s["n"])) if s else "aucune sortie"), flush=True)
-    doc = {"v": 1, "t": int(time.time() * 1000), "min": MIN_USD, "traders": out}
+    doc = {"v": 1, "t": int(time.time() * 1000), "min": MIN_USD, "traders": out, "eq": equity(tr) if not only else {}, "eq_t": int(time.time() * 1000)}
     if os.environ.get("DRY"): print(json.dumps(doc))
     else: publish(doc)
 

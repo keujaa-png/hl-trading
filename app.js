@@ -131,9 +131,11 @@ function addDex(a, d) { if (d && d !== "xyz" && !(dexs[a] ||= []).includes(d)) {
 
 // ---------- exécutions des traders sur 24 h ----------
 const fills = {}; let fillsReady = 0, fillsT = 0, fillsLoading = false, partial = new Set();
+let deep = store.get("feedV", 1) !== 2;   // la règle d'alerte a changé : la liste repart de zéro et la dernière semaine est relue une fois
+if (deep) { feed = []; store.set("feed", feed); store.set("feedV", 2) }
 const isPerp = c => !/^[@#+]/.test(c) && !c.includes("/");
 async function loadFills(a, first) {
-  const had = fills[a] || [], ids = new Set(had.map(f => f.tid)), from = Date.now() - DAY;
+  const had = fills[a] || [], ids = new Set(had.map(f => f.tid)), from = Date.now() - (deep ? 7 : 1) * DAY;
   let st = had.length ? had.at(-1).time : from, all = had.filter(f => f.time >= from), n = 0;
   for (; n < 8; n++) {
     const b = await post({ type: "userFillsByTime", user: a, startTime: Math.floor(st), aggregateByTime: true }, 20, first); used.push([Date.now(), b.length / 20]);
@@ -152,18 +154,25 @@ async function refreshFills() {
 let tick; function later() { clearTimeout(tick); tick = setTimeout(() => { mergeFeed(); render() }, 400) }
 
 // nouveaux trades : la position d'un compte sur un marché franchit 1 M$, ou change de sens à 1 M$ ou plus ; réductions et clôtures ignorées
-const NEW = 1e6;
+// Seuil d'alerte : 50 % de la valeur du compte du trader sur Hyperliquid, 1 M$ au minimum (mêmes valeurs que PCT et FLOOR dans tools/alerts.py).
+const A_PCT = .5, A_MIN = 1e6, eqOf = t => t.mine ? 0 : +stats.d?.eq?.[t.id] || 0, thrOf = t => Math.max(A_MIN, A_PCT * eqOf(t));
+// Même règle que la tâche d'alertes (tools/watch10.py). Sur un marché : « nouveau » quand la position atteint le seuil en partant de moins de la moitié
+// du seuil ou après un retournement ; « renfort » (r) quand le trader ajoute au moins le seuil en moins d'une heure à une position déjà connue.
 function newTrades(t) {
-  const out = [];
+  const out = [], thr = thrOf(t);
   for (const a of t.accts) {
     const by = {}; for (const f of fills[a] || []) (by[f.coin] ||= []).push(f);
     for (const [c, fs] of Object.entries(by)) {
       fs.sort((x, y) => x.time - y.time);
-      let armed = Math.abs(fs[0].sp) * fs[0].px < NEW, ev = null;
+      let armed = Math.abs(fs[0].sp) * fs[0].px < thr / 2, ev = null, adds = [], mute = 0;
       for (const f of fs) {
         const p0 = f.sp, p1 = p0 + (f.side === "B" ? 1 : -1) * f.sz, n0 = Math.abs(p0) * f.px, n1 = Math.abs(p1) * f.px, flip = p0 * p1 < 0;
-        if (flip || n0 < NEW / 2) armed = true;   // redevient « nouveau » après un retour sous 500 k$ ou un changement de sens
-        if (armed && n1 >= NEW) { armed = false; out.push(ev = { k: a + "|" + c + "|" + f.tid, id: t.id, a, c, d: Math.sign(p1), f: flip && n0 >= NEW / 2, t: f.time, n: n1, p: f.px }) }
+        if (flip || n0 < thr / 2) armed = true;   // redevient « nouveau » après un retour sous la moitié du seuil ou un changement de sens
+        if (flip) adds = [];
+        adds = adds.filter(x => f.time - x[0] <= 36e5); adds.push([f.time, (Math.abs(p1) - (flip ? 0 : Math.abs(p0))) * f.px]);
+        const grown = adds.reduce((s, x) => s + x[1], 0), mk = r => ({ k: a + "|" + c + "|" + f.tid, id: t.id, a, c, d: Math.sign(p1), f: !r && flip && n0 >= thr / 2, r, t: f.time, n: n1, p: f.px });
+        if (armed && n1 >= thr) { armed = false; out.push(ev = mk(0)); adds = []; mute = f.time + 36e5 }
+        else if (!armed && f.time >= mute && grown >= thr) { out.push(ev = mk(1)); adds = []; mute = f.time + 36e5 }
         else if (ev && Math.sign(p1) === ev.d && f.time - ev.t <= 36e5 && n1 > ev.n) ev.n = n1;   // taille atteinte dans l'heure qui suit
       }
     }
@@ -171,6 +180,8 @@ function newTrades(t) {
   return out;
 }
 function mergeFeed() {   // l'historique reste sur ce téléphone, 14 jours
+  if (!stats.d?.eq || !fillsT) return;   // pas d'alerte calculée tant que la valeur des comptes, dont dépend le seuil, n'est pas connue
+  deep = false;
   const have = new Map(feed.map(e => [e.k, e])), n = feed.length; let ch = false;
   for (const e of traders.flatMap(newTrades)) { const o = have.get(e.k); if (!o) { feed.push(e); have.set(e.k, e); ch = true } else if (e.n > o.n) { o.n = e.n; ch = true } }
   feed = feed.filter(e => e.t >= Date.now() - 14 * DAY).sort((x, y) => y.t - x.t).slice(0, 300);
@@ -745,7 +756,7 @@ const liveFeed = () => feed.filter(e => stillOpen(e) !== false);   // l'écran A
 function tradeRow(e, who = true) {
   const t = traders.find(t => t.id === e.id); if (!t) return "";
   const p = book(t).ps.find(p => p.a === e.a && p.c === e.c), open = stillOpen(e);
-  const what = `${e.f ? "Retourne en" : "Nouveau"} <span class="${cls(e.d)}">${side(e.d)}</span> ${esc(coin(e.c))}`;
+  const what = `${e.r ? "Renforce son" : e.f ? "Retourne en" : "Nouveau"} <span class="${cls(e.d)}">${side(e.d)}</span> ${esc(coin(e.c))}`;
   return `<${who ? `a href="#t-${traders.indexOf(t)}"` : "div"} class="row"><div class="l1"><b>${e.t > newSince && newSince ? '<i class="dot" title="Nouveau"></i>' : ""}${who ? esc(name(t)) : what}</b><span>${usd(e.n)}</span></div>
   ${who ? `<div>${what}</div>` : ""}
   <div class="l2"><span>${who ? hm(e.t) : dhm(e.t)}, vers ${px(e.p)}</span><span>${open == null ? "" : open && p ? "encore ouverte, " + usd(p.v) : open ? "encore ouverte" : "refermée depuis"}</span></div></${who ? "a" : "div"}>`;
@@ -755,7 +766,8 @@ function vTrades() {
   let d = "";
   const rows = l.map(e => { const x = new Date(e.t).toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long" }), h = x !== d ? `<p class="day">${x[0].toUpperCase() + x.slice(1)}</p>` : ""; d = x; return h + tradeRow(e) }).join("");
   return `<h1>${n ? `${n} ${n > 1 ? "nouveaux trades" : "nouveau trade"} en 24 h` : load ? "Nouveaux trades" : "Aucun nouveau trade en 24 h"}</h1>
-  <p class="mut">Positions ouvertes ou retournées à 1 M$ et plus chez les traders suivis, encore ouvertes aujourd'hui. Les réductions et les clôtures ne sont pas listées.</p>
+  <p class="mut">Positions ouvertes, retournées ou renforcées d'un coup d'au moins ${Math.round(A_PCT * 100)} % du compte du trader (${usd(A_MIN)} au minimum), encore ouvertes aujourd'hui. Les réductions et les clôtures ne sont pas listées.</p>
+  ${stats.d?.eq ? "" : `<p class="mut">Seuils en cours de lecture : la liste se remplit dès qu'ils sont connus.</p>`}
   ${pushBox()}
   ${load ? `<p class="mut">Lecture des ordres : ${fillsReady} comptes sur ${total}</p>` : ""}
   ${rows || (load ? "" : `<p class="empty">Rien pour l'instant. Les nouveaux trades s'ajoutent ici au fil des jours.</p>`)}
@@ -828,7 +840,7 @@ function vTrader(t) {
   if (c) {
     const e = c.at(-1); chart = `<div class="big ${cls(e)}">${sgn(e)}</div>${spark(c, "Évolution du PnL", c.t)}`;
   }
-  return `<a class="txt" href="#traders">Retour aux traders</a><h1>${esc(name(t))}</h1><p class="mut">${short(t.accts[0])}${t.accts.length > 1 ? ` et ${plur(t.accts.length - 1, "compte")} lié${t.accts.length > 2 ? "s" : ""}` : ""}${t.mine ? "" : `, alerte ${t.id === "0x15a4" ? "à chaque mouvement" : "dès " + usd(t.min)}`}</p>
+  return `<a class="txt" href="#traders">Retour aux traders</a><h1>${esc(name(t))}</h1><p class="mut">${short(t.accts[0])}${t.accts.length > 1 ? ` et ${plur(t.accts.length - 1, "compte")} lié${t.accts.length > 2 ? "s" : ""}` : ""}${t.mine ? "" : `, alerte dès ${usd(thrOf(t))}${eqOf(t) > 0 ? ` (${Math.round(A_PCT * 100)} % de son compte de ${usd(eqOf(t))}${thrOf(t) === A_MIN ? ", minimum " + usd(A_MIN) : ""})` : ""}${t.id === "0x15a4" ? ", notification à chaque mouvement" : ""}`}</p>
   ${ps.length ? `<div class="ends" style="margin-top:16px"><div class="short"><b>${usd(S)}</b>en short</div><div class="long"><b>${usd(L)}</b>en long</div><div class="${cls(u)}"><b>${sgn(u)}</b>latent</div></div>` : ""}
   <h2>PnL</h2>${chart}${seg("period", period, [["day", "24 h"], ["week", "7 j"], ["month", "30 j"], ["allTime", "Total"]])}
   <h2>Win rate</h2>${vStats(t)}
@@ -1158,15 +1170,16 @@ async function pushInit() {
 document.addEventListener("visibilitychange", () => { if (!document.hidden) { pushCheck(); loadStats() } });
 let statsBusy = false;
 async function loadStats() {   // lu au plus toutes les 6 heures dans la demande GitHub dont le numéro est dans push.json ; seule celle écrite par la tâche est acceptée
-  if (statsBusy || Date.now() - stats.t < 6 * 36e5) return; statsBusy = true;
+  if (statsBusy || Date.now() - stats.t < (stats.d?.eq ? 6 * 36e5 : 6e4)) return; statsBusy = true;
   try {
     const c = await pushCfgLoad(); if (!c.stats) return;
     const r = await fetch(`https://api.github.com/repos/${c.repo}/issues/${c.stats}`, { cache: "no-store" }); if (!r.ok) throw 0;
     const x = await r.json(), m = x.user?.login === "github-actions[bot]" && /```json\n([\s\S]*?)\n```/.exec(x.body || ""), d = m && JSON.parse(m[1]);
     if (!d || d.v !== 1 || typeof d.traders !== "object" || !d.traders) throw 0;
     for (const s of Object.values(d.traders)) if (![s.n, s.w, s.gw, s.gl, s.since, ...s.l, ...s.s].every(Number.isFinite)) throw 0;
-    stats = { t: Date.now(), d }; store.set("stats", stats); if (route() === "traders" || curTrader()) render();
-  } catch { stats.t = Date.now() - 6 * 36e5 + 6e5 }   // illisible : nouvel essai dans 10 minutes, on garde les chiffres précédents
+    if (d.eq != null && (typeof d.eq !== "object" || !Object.values(d.eq).every(Number.isFinite))) throw 0;
+    stats = { t: Date.now(), d }; store.set("stats", stats); mergeFeed(); render();
+  } catch { stats.t = stats.d?.eq ? Date.now() - 6 * 36e5 + 6e5 : Date.now() }   // illisible : nouvel essai dans 10 minutes (1 minute tant que les seuils manquent), on garde les chiffres précédents
   finally { statsBusy = false }
 }
 loadStats();
@@ -1246,7 +1259,7 @@ function lockInit() { $("unlockb").onclick = () => unlock(); $("lockreset").oncl
 document.addEventListener("visibilitychange", () => { if (document.hidden) hiddenAt = Date.now(); else if (lock && !locked && hiddenAt && Date.now() - hiddenAt > LOCK_AFTER) { lockNow(); unlock(true) } });
 
 // ---------- rythme : seulement quand l'app est à l'écran ----------
-setInterval(() => {   // suivi : positions toutes les minutes, ordres toutes les 2 minutes
+setInterval(() => { loadStats();   // suivi : positions toutes les minutes, ordres toutes les 2 minutes
   if (document.hidden || ownRoutes.includes(route())) return;
   if (Date.now() - posT > 6e4) refreshPos(); if (fillsT && Date.now() - fillsT > 12e4) refreshFills();
 }, 5e3);

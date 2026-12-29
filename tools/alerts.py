@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Envoie les alertes des traders suivis en notifications de l'app (Web Push).
 # Les appareils s'inscrivent par une demande (issue) chiffrée ouverte sur le dépôt par son propriétaire : voir read_requests.
-# Les règles sont celles des alertes ntfy : tools/watch10.py, repris tel quel (seuils de 1 à 3 M$ selon le trader, tout mouvement de 0x15a4).
+# Les règles sont dans tools/watch10.py : nouvelle position ou gros renfort d'au moins 50 % du compte du trader (1 M$ au minimum), tout mouvement de 0x15a4.
 import ast, base64, hashlib, json, os, re, subprocess, sys, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse
@@ -16,6 +16,7 @@ KEY = os.environ.get("VAPID_PRIVATE_KEY", "").strip()
 REPO = os.environ.get("GITHUB_REPOSITORY") or CFG["repo"]
 API, OWNER, TOKEN = "https://api.github.com/repos/" + REPO, REPO.split("/")[0].lower(), os.environ.get("GH_TOKEN", "")
 TITLE = "Abonnement notifications"
+PCT, FLOOR = 0.5, 1e6   # seuil d'alerte : 50 % de la valeur du compte du trader, 1 M$ au minimum. Mêmes valeurs dans app.js (A_PCT, A_MIN).
 LINKS = "https://raw.githubusercontent.com/keujaa-png/bybit-spaghetti/main/linked_wallets.json"
 
 os.makedirs(STATE_DIR, exist_ok=True)
@@ -92,9 +93,17 @@ def send(title, body, only=None):
             print("Envoi impossible :", type(e).__name__)
     return n
 
-def watch():   # lignes d'alerte déjà rédigées, comme pour ntfy
+def thresholds():   # seuil par trader, d'après la valeur des comptes publiée par la tâche « Statistiques traders » ; à défaut, les dernières valeurs connues
+    try:
+        i = gh("/issues/%d" % CFG["stats"]); d = json.loads(re.search(r"```json\n(.*?)\n```", i.get("body") or "", re.S).group(1))
+        if i["user"]["login"] != "github-actions[bot]": raise ValueError("auteur inattendu")
+        st["eq"] = {k: float(v) for k, v in d["eq"].items() if float(v) >= 0}
+    except Exception as e: print("Valeur des comptes illisible (%s) : %s." % (type(e).__name__, "dernières valeurs connues" if st.get("eq") else "seuils fixes"))
+    return {lab: [max(FLOOR, PCT * v), v] for lab, v in (st.get("eq") or {}).items()}
+
+def watch():   # lignes d'alerte déjà rédigées
     before = open(WATCH_STATE).read() if os.path.exists(WATCH_STATE) else None
-    env = {k: v for k, v in os.environ.items() if k not in ("VAPID_PRIVATE_KEY", "GH_TOKEN")}; env["HOME"] = STATE_DIR
+    env = {k: v for k, v in os.environ.items() if k not in ("VAPID_PRIVATE_KEY", "GH_TOKEN")}; env["HOME"] = STATE_DIR; env["SEUILS"] = json.dumps(thresholds())
     out = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "watch10.py")], capture_output=True, text=True, env=env, timeout=480).stdout.strip()
     if out == "ERREUR_API" or not out:   # rien n'est perdu : la prochaine exécution reprendra la même période
         if before is None:
@@ -160,4 +169,4 @@ if ready and subs:
         send(title, rest[:1].upper() + rest[1:])
     if len(lines) > 8: send("Traders suivis", "%d autres mouvements. Ouvre l'app pour les voir." % (len(lines) - 8))
 sent += [hashlib.sha256(l.encode()).hexdigest()[:16] for l in lines]
-json.dump({"subs": subs, "gone": gone[-50:], "sent": sent[-400:], "maj": st.get("maj"), "maj_t": st.get("maj_t", 0)}, open(STATE, "w"))
+json.dump({"subs": subs, "gone": gone[-50:], "sent": sent[-400:], "maj": st.get("maj"), "maj_t": st.get("maj_t", 0), "eq": st.get("eq")}, open(STATE, "w"))

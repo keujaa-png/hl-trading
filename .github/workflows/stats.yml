@@ -1,9 +1,16 @@
 name: Statistiques traders
 # Une fois par jour : relit les exécutions publiques des traders suivis, calcule leur win rate et le publie dans une demande (issue) que l'app lit.
+# Quatre fois par jour : relit la valeur de leurs comptes, dont dépend le seuil d'alerte.
 on:
   schedule:
-    - cron: "23 21 * * *"
+    - cron: "23 21 * * *"          # calcul complet : win rate et valeur des comptes
+    - cron: "53 3,9,15 * * *"      # passage court : valeur des comptes seulement (le seuil d'alerte en dépend)
   workflow_dispatch:
+    inputs:
+      equity_only:
+        description: Relire seulement la valeur des comptes
+        type: boolean
+        default: false
 permissions:
   contents: read
   issues: write   # pour publier le résultat
@@ -22,3 +29,4 @@ jobs:
       - run: python tools/stats.py
         env:
           GH_TOKEN: ${{ github.token }}
+          EQ_ONLY: ${{ inputs.equity_only == true || (github.event_name == 'schedule' && github.event.schedule != '23 21 * * *') }}
