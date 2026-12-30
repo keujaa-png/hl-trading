@@ -3,8 +3,19 @@ self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", e => e.waitUntil(self.clients.claim()));
 self.addEventListener("push", e => {
   let d = {}; try { d = e.data.json() } catch { d = { body: e.data ? e.data.text() : "" } }
-  e.waitUntil(self.registration.showNotification(d.title || "HL Trading", { body: d.body || "", icon: "icon.png", data: { url: d.url || "./#trades" } }));
+  e.waitUntil(Promise.all([self.registration.showNotification(d.title || "HL Trading", { body: d.body || "", icon: "icon.png", data: { url: d.url || "./#trades" } }), keep(d)]));
 });
+// Chaque notification reçue est gardée sur l'appareil (les 60 dernières) : l'écran Alertes les affiche tout de suite, sans attendre de relire les traders.
+let line = Promise.resolve();
+const keep = d => line = line.then(() => keep1(d));   // l'une après l'autre : deux notifications arrivées en même temps ne s'écrasent pas
+async function keep1(d) {
+  try {
+    const c = await caches.open("meta"), r = await c.match("notifs"), l = r ? await r.json() : [];
+    l.unshift({ t: Date.now(), title: String(d.title || "").slice(0, 120), body: String(d.body || "").slice(0, 600), url: String(d.url || "").slice(0, 40) });
+    await c.put("notifs", new Response(JSON.stringify(l.slice(0, 60))));
+    for (const w of await self.clients.matchAll({ type: "window", includeUncontrolled: true })) w.postMessage({ inbox: 1 });
+  } catch {}
+}
 self.addEventListener("notificationclick", e => {
   e.notification.close();
   const url = new URL(e.notification.data?.url || "./#trades", self.registration.scope).href;
