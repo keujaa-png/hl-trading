@@ -785,20 +785,43 @@ async function loadInbox() {
     if (JSON.stringify(ok) !== JSON.stringify(inbox)) { inbox = ok; if (route() === "trades") render() }
   } catch {}
 }
-function noteRows(l) {   // une notification de trade disparaît d'ici dès que le même trade figure dans la liste calculée en dessous
+// Lit le texte d'une notification de trade (rédigé par tools/watch10.py) pour l'afficher comme les lignes calculées. Rend null si le texte n'a pas la forme attendue.
+function noteParse(x) {
+  const amt = s => { const m = /([\d.]+) ?(Md|M|k)?\$/.exec(s || ""); return m ? +m[1] * ({ Md: 1e9, M: 1e6, k: 1e3 }[m[2]] || 1) : NaN }, b = x.body;
+  const at = /(\d\d)\/(\d\d) (\d\d):(\d\d) \(heure de HK\)/.exec(b), y = new Date(x.t).getUTCFullYear(), t = at ? Date.UTC(y, at[2] - 1, +at[1], at[3] - 8, +at[4]) : x.t;
+  const cur = /Position actuelle : (LONG|SHORT) ([\d.]+ ?(?:Md|M|k)?\$)/.exec(b), gone = /Plus de position sur ce marché|Position déjà refermée/.test(b);
+  let m = /^(Nouveau|Renforce son) (LONG|SHORT) ([A-Za-z0-9:]{1,24}) de ([\d.]+ ?(?:Md|M|k)?\$)(?:.*?position de ([\d.]+ ?(?:Md|M|k)?\$))?.*?vers ([\d.]+) \$/.exec(b);
+  if (m) return { what: m[1], d: m[2] === "LONG" ? 1 : -1, c: m[3], n: amt(m[5] || m[4]), p: +m[6], t, gone };
+  const parts = b.split(" sur ")[0].split(" ; ").map(s => /^(Open|Close) (Long|Short) ([\d.]+ ?(?:Md|M|k)?\$) à ([\d.]+) \$/.exec(s)).filter(Boolean), c = (/ sur ([A-Za-z0-9:]{1,24}), premier ordre/.exec(b) || [])[1];
+  if (!parts.length || !c) return null;
+  m = parts.sort((p, q) => amt(q[3]) - amt(p[3]))[0]; const n = amt(m[3]), open = m[1] === "Open", d = m[2] === "Long" ? 1 : -1, now = cur ? amt(cur[2]) : 0;
+  return { what: open ? (cur && now <= n * 1.05 ? "Nouveau" : "Renforce son") : gone ? "Ferme son" : "Réduit son", d, c, n, p: +m[4], t, gone };
+}
+const noteTime = x => noteParse(x)?.t || x.t;
+function noteRow(x) {
+  const i = traders.findIndex(t => t.id === noteId(x)), t = traders[i], m = /^\.\/#ordre:([A-Za-z0-9]{1,12})$/.exec(x.url || ""), href = m ? "#ordre:" + m[1] : i >= 0 ? "#t-" + i : "#trades", p = t && noteParse(x);
+  if (p && isFinite(p.n) && isFinite(p.p)) {   // même présentation qu'un trade calculé
+    const ps = book(t).ps.filter(q => q.c === p.c), v = ps.reduce((s, q) => s + q.v, 0), known = posT && posT >= x.t;
+    return `<a class="row" href="${href}"><div class="l1"><b>${esc(name(t))}</b><span>${usd(p.n)}</span></div>
+  <div>${p.what} <span class="${cls(p.d)}">${side(p.d)}</span> ${esc(coin(p.c))}</div>
+  <div class="l2"><span>${hm(p.t)}, vers ${px(p.p)}</span><span>${!known ? "" : ps.length ? "encore ouverte, " + usd(v) : "refermée depuis"}</span></div></a>`;
+  }
+  const [head, ...rest] = x.body.split("\n");   // alerte prix + news, bascule de majorité : le titre, la news, puis l'heure et le prix
+  return `<a class="row" href="${href}"><div class="l1"><b>${esc(x.title)}</b><span></span></div>
+  ${rest.length ? `<div>${rest.map(esc).join("<br>")}</div>` : ""}
+  <div class="l2"><span>${hm(x.t)}${head ? ", " + esc(head.replace(/ Touche pour ouvrir le ticket\.$/, "")) : ""}</span><span></span></div></a>`;
+}
+function notes(l) {   // une notification de trade disparaît d'ici dès que le même trade figure dans la liste calculée
   const seen = x => { const id = noteId(x), c = noteCoin(x); return id && c && /^(Nouveau|Renforce)/.test(x.body) && l.some(e => e.id === id && e.c === c && Math.abs(e.t - x.t) < 2e6) };
-  return inbox.filter(x => Date.now() - x.t < 2 * DAY && !seen(x)).map(x => {
-    const i = traders.findIndex(t => t.id === noteId(x)), m = /^\.\/#ordre:([A-Za-z0-9]{1,12})$/.exec(x.url || "");
-    return `<a class="row" href="${m ? "#ordre:" + m[1] : i >= 0 ? "#t-" + i : "#trades"}"><div class="l1"><b>${esc(x.title)}</b><span>${dhm(x.t)}</span></div><div>${esc(x.body).replace(/\n/g, "<br>")}</div></a>`;
-  }).join("");
+  return inbox.filter(x => Date.now() - x.t < 2 * DAY && !seen(x));
 }
 function vTrades() {
   const total = traders.flatMap(t => t.accts).length, load = fillsReady < total && !fillsT, all = feed.filter(e => traders.some(t => t.id === e.id)), l = all.filter(e => stillOpen(e) !== false), gone = all.length - l.length, n = l.filter(e => e.t > Date.now() - DAY).length;
-  let d = "";
-  const rows = l.map(e => { const x = new Date(e.t).toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long" }), h = x !== d ? `<p class="day">${x[0].toUpperCase() + x.slice(1)}</p>` : ""; d = x; return h + tradeRow(e) }).join("");
+  let d = "";   // trades calculés et notifications reçues, dans une seule liste par date
+  const items = [...l.map(e => ({ t: e.t, h: tradeRow(e) })), ...notes(l).map(x => ({ t: noteTime(x), h: noteRow(x) }))].sort((x, y) => y.t - x.t);
+  const rows = items.map(e => { const x = new Date(e.t).toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long" }), h = x !== d ? `<p class="day">${x[0].toUpperCase() + x.slice(1)}</p>` : ""; d = x; return h + e.h }).join("");
   return `<h1>${n ? `${n} ${n > 1 ? "nouveaux trades" : "nouveau trade"} en 24 h` : load ? "Nouveaux trades" : "Aucun nouveau trade en 24 h"}</h1>
   ${pushBox()}
-  ${noteRows(l)}
   ${rows}`;
 }
 function vMarkets() {
