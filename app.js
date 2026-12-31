@@ -313,10 +313,15 @@ const cndl = x => ({ time: ct(x.t), open: x.o, high: x.h, low: x.l, close: x.c }
 const cKey = () => ticket.coin + "|" + iv + "|" + cfg.testnet, mapC = d => d.map(x => ({ t: x.t, o: +x.o, h: +x.h, l: +x.l, c: +x.c, v: +x.v }));
 async function loadCandles() {
   const c = ticket.coin, k = cKey(), now = Date.now(); if (cBusy === k) return; cBusy = k;
-  if (candles.k !== k) { candles = { k, list: [], t: 0, end: false }; drawChart(true) }
+  if (candles.k !== k) { const old = store.get("cd", {})[k]; candles = { k, list: Array.isArray(old) ? old : [], t: 0, end: false, cached: Array.isArray(old) && old.length > 0 }; drawChart(true) }   // le graphique du dernier passage s'affiche tout de suite, puis il est mis à jour
   try {
     const d = mapC(await post({ type: "candleSnapshot", req: { coin: c, interval: iv, startTime: Math.max(0, now - 400 * IV[iv]), endTime: now } }, 27, true, net()));
-    if (candles.k === k) { const first = !candles.list.length, old = d.length ? candles.list.filter(x => x.t < d[0].t) : candles.list; candles.list = [...old, ...d]; candles.t = now; candles.err = false; if (cBusy === k) cBusy = ""; return drawChart(first) }
+    if (candles.k === k) {
+      if (candles.cached && d.length && candles.list.length && d[0].t > candles.list.at(-1).t + IV[iv]) candles.list = [];   // graphique gardé trop ancien : il laisserait un trou
+      const first = !candles.list.length || candles.cached, old = d.length ? candles.list.filter(x => x.t < d[0].t) : candles.list; candles.list = [...old, ...d]; candles.t = now; candles.err = false; candles.cached = false; if (cBusy === k) cBusy = "";
+      if (d.length) { const all = store.get("cd", {}); delete all[k]; all[k] = d.slice(-300); for (const x of Object.keys(all).slice(0, -4)) delete all[x]; store.set("cd", all) }   // les 4 derniers graphiques ouverts sont gardés
+      return drawChart(first);
+    }
   } catch { if (candles.k === k) { candles.err = true; candles.t = now } }
   if (cBusy === k) cBusy = ""; chartNote();
 }
@@ -835,9 +840,13 @@ function vMarkets() {
 }
 const port = {};   // historique de PnL par trader
 async function loadPort(t) {
-  if (port[t.id]) return; port[t.id] = { load: true };
-  const r = (await Promise.allSettled(t.accts.map(a => post({ type: "portfolio", user: a }, 20, true)))).filter(x => x.status === "fulfilled").map(x => Object.fromEntries(x.value));
-  port[t.id] = r.length ? { r } : { fail: true }; if (route() === "t-" + traders.indexOf(t)) render();
+  if (port[t.id]) return; const old = store.get("ports", {})[t.id];
+  port[t.id] = Array.isArray(old) ? { r: old, load: true } : { load: true };   // la courbe du dernier passage s'affiche tout de suite, puis elle est mise à jour
+  const r = (await Promise.allSettled(t.accts.map(a => post({ type: "portfolio", user: a }, 20, true)))).filter(x => x.status === "fulfilled")
+    .map(x => { const o = Object.fromEntries(x.value); return Object.fromEntries(["day", "week", "month", "allTime"].map(k => [k, { pnlHistory: (o[k]?.pnlHistory || []).map(([a, b]) => [a, Math.round(+b)]) }])) });
+  port[t.id] = r.length ? { r } : Array.isArray(old) ? { r: old } : { fail: true };
+  if (r.length) { const all = store.get("ports", {}); delete all[t.id]; all[t.id] = r; for (const x of Object.keys(all).slice(0, -6)) delete all[x]; store.set("ports", all) }   // les 6 derniers traders ouverts sont gardés
+  if (curTrader()?.id === t.id) render();
 }
 // --- ordres en attente d'un trader : publics sur Hyperliquid, relus au plus une fois par minute tant que sa fiche est ouverte ---
 const ORD_MIN = 1e6; let ords = {};
@@ -850,7 +859,7 @@ async function loadOrd(t) {
     const mids = Object.assign({}, ...(await Promise.allSettled(dx.map(d => post({ type: "allMids", ...(d ? { dex: d } : {}) }, 2, true)))).map(x => x.value || {}));
     ords[t.id] = { t: Date.now(), list, mids };
   } else ords[t.id] = { t: Date.now() - 4e4, list: o?.list, mids: o?.mids, fail: true };   // lecture incomplète : on garde la précédente et on réessaie vite
-  if (route() === "t-" + traders.indexOf(t)) render();
+  if (curTrader()?.id === t.id) render();
 }
 function ordGroups(t) {   // regroupés par marché, sens et type : une échelle d'ordres compte pour son total
   const ps = book(t).ps, g = {}, seen = new Set();
