@@ -38,6 +38,7 @@ async function refresh() {
   const c = await caches.open(name); await c.put("./", r);
   await Promise.all([app, ...FILES].map(async u => { const x = await fetch(u, { cache: "no-cache" }); if (!x.ok) throw new Error(u); await c.put(u, x) }));
   await set("ready", name);
+  for (const w of await self.clients.matchAll({ type: "window", includeUncontrolled: true })) w.postMessage({ ready: name });   // l'app ouverte se recharge d'elle-même si rien n'est en cours
 }
 self.addEventListener("fetch", e => {
   const q = e.request, u = new URL(q.url);

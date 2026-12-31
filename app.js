@@ -765,6 +765,16 @@ function tradeRow(e, who = true) {
   ${who ? `<div>${what}</div>` : ""}
   <div class="l2"><span>${who ? hm(e.t) : dhm(e.t)}, vers ${px(e.p)}</span><span>${open == null ? "" : open && p ? "encore ouverte, " + usd(p.v) : open ? "encore ouverte" : "refermée depuis"}</span></div></${who ? "a" : "div"}>`;
 }
+// mise à jour : dès qu'une nouvelle version est prête dans le cache de l'appareil, l'app se recharge d'elle-même, sauf si un ordre ou une saisie est en cours
+const VER = new URL(import.meta.url).searchParams.get("v") || "";
+async function maybeUpdate() {
+  try {
+    const r = await (await caches.open("meta")).match("ready"), name = r ? await r.text() : "";
+    if (!name || name === "shell-" + VER || sessionStorage.getItem("upd") === name) return;   // une seule tentative par version
+    if (busy || !$("sheet").hidden || ticket.size || /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || "")) return;
+    sessionStorage.setItem("upd", name); location.reload();
+  } catch {}
+}
 // notifications reçues sur cet appareil, gardées par sw.js : affichées tout de suite en tête de l'écran Alertes
 let inbox = [];
 const noteId = x => (/^Trader (#\d+)/.exec(x.title) || /^(0x[0-9a-fA-F]{4})/.exec(x.title) || [])[1] || "", noteCoin = x => (/\b(?:LONG|SHORT) ([A-Za-z0-9:]{1,24})/.exec(x.body) || [])[1] || "";
@@ -1051,7 +1061,7 @@ function btcLink() {   // une notification de gros mouvement ouvre #ordre:MARCHE
 }
 function enter() { const r = route(); feeds(); if (r === "compte" || r === "ordre" || r === "reglages") loadMe(!me.t || Date.now() - me.t > 6e4); if (r === "ordre") selectCoin(ticket.coin); else if (r === "choix") openPicker(); }
 addEventListener("hashchange", () => { btcLink(); closeSheet(); render(true); enter() });
-if ("serviceWorker" in navigator) navigator.serviceWorker.addEventListener("message", e => { if (e.data?.inbox) loadInbox(); const o = e.data?.open; if (typeof o === "string" && (o === "#trades" || /^#ordre:[A-Za-z0-9]{1,12}$/.test(o)) && location.hash !== o) location.hash = o });   // notification touchée alors que l'app est déjà ouverte
+if ("serviceWorker" in navigator) navigator.serviceWorker.addEventListener("message", e => { if (e.data?.inbox) loadInbox(); if (e.data?.ready) maybeUpdate(); const o = e.data?.open; if (typeof o === "string" && (o === "#trades" || /^#ordre:[A-Za-z0-9]{1,12}$/.test(o)) && location.hash !== o) location.hash = o });   // notification touchée alors que l'app est déjà ouverte
 $("refresh").onclick = () => { const r = route(); if (r === "compte" || r === "reglages") { softT = 0; loadMe(true) } else if (r === "choix") { mkErr = ""; cur().mk = {}; stamp(); openPicker() } else if (r === "ordre") { delete cur().mk[dexOf(ticket.coin)]; selectCoin(ticket.coin) } else { refreshPos(); refreshFills() } };
 function setFav(c) { favs = favs.includes(c) ? favs.filter(x => x !== c) : [...favs, c]; store.set("favs", favs) }
 $("view").addEventListener("click", e => {
@@ -1294,9 +1304,9 @@ setInterval(() => { if (!document.hidden && route() === "ordre") { paintHead(); 
 setInterval(() => { if (!document.hidden && route() === "choix") for (const d of ["", "xyz"]) if (cur().mk[d]) refreshMids(d).then(paintPick, () => {}) }, 6e3);
 let n10 = 0;
 setInterval(() => { if (!document.hidden && cfg.addr && ["compte", "ordre"].includes(route())) loadMe(++n10 % 6 === 0) }, 1e4);   // compte toutes les 10 secondes
-document.addEventListener("visibilitychange", () => { if (document.hidden) return; loadInbox(); enter(); if (!ownRoutes.includes(route()) && Date.now() - posT > 15e3) { refreshPos(); if (fillsT) refreshFills() } });
+document.addEventListener("visibilitychange", () => { if (document.hidden) return; loadInbox(); maybeUpdate(); enter(); if (!ownRoutes.includes(route()) && Date.now() - posT > 15e3) { refreshPos(); if (fillsT) refreshFills() } });
 
-btcLink(); lockInit(); render(true); enter(); pushInit(); loadInbox();
+btcLink(); lockInit(); render(true); enter(); pushInit(); loadInbox(); setTimeout(maybeUpdate, 2500);
 fetch(LINKS).then(r => r.json()).then(j => { store.set("links", j.liens || []); buildTraders(j.liens || []) }).catch(() => {})
   .finally(async () => { if (ownRoutes.includes(route())) await new Promise(r => setTimeout(r, 4e3));   // ton compte d'abord, le suivi des traders ensuite
     await refreshPos(); await refreshFills(); scanDexs().catch(() => {}) });
