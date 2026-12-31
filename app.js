@@ -311,15 +311,15 @@ let iv = IV[store.get("iv", "15m")] ? store.get("iv", "15m") : "15m", ema = stor
 const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim(), TZ = -new Date().getTimezoneOffset() * 60, ct = t => Math.floor(t / 1000) + TZ;
 const cndl = x => ({ time: ct(x.t), open: x.o, high: x.h, low: x.l, close: x.c }), vbar = x => ({ time: ct(x.t), value: x.v || 0, color: css(x.c >= x.o ? "--long" : "--short") + "55" });
 const cKey = () => ticket.coin + "|" + iv + "|" + cfg.testnet, mapC = d => d.map(x => ({ t: x.t, o: +x.o, h: +x.h, l: +x.l, c: +x.c, v: +x.v }));
-async function loadCandles() {
-  const c = ticket.coin, k = cKey(), now = Date.now(); if (cBusy === k) return; cBusy = k;
+async function loadCandles(soft) {   // soft : inutile de relire un graphique chargé il y a moins de 15 secondes
+  const c = ticket.coin, k = cKey(), now = Date.now(); if (cBusy === k || (soft && candles.k === k && now - candles.t < 15e3)) return; cBusy = k;
   if (candles.k !== k) { const old = store.get("cd", {})[k]; candles = { k, list: Array.isArray(old) ? old : [], t: 0, end: false, cached: Array.isArray(old) && old.length > 0 }; drawChart(true) }   // le graphique du dernier passage s'affiche tout de suite, puis il est mis à jour
   try {
     const d = mapC(await post({ type: "candleSnapshot", req: { coin: c, interval: iv, startTime: Math.max(0, now - 400 * IV[iv]), endTime: now } }, 27, true, net()));
     if (candles.k === k) {
       if (candles.cached && d.length && candles.list.length && d[0].t > candles.list.at(-1).t + IV[iv]) candles.list = [];   // graphique gardé trop ancien : il laisserait un trou
       const first = !candles.list.length || candles.cached, old = d.length ? candles.list.filter(x => x.t < d[0].t) : candles.list; candles.list = [...old, ...d]; candles.t = now; candles.err = false; candles.cached = false; if (cBusy === k) cBusy = "";
-      if (d.length) { const all = store.get("cd", {}); delete all[k]; all[k] = d.slice(-300); for (const x of Object.keys(all).slice(0, -4)) delete all[x]; store.set("cd", all) }   // les 4 derniers graphiques ouverts sont gardés
+      if (d.length) { const all = store.get("cd", {}); delete all[k]; all[k] = d.slice(-300); for (const x of Object.keys(all).slice(0, -8)) delete all[x]; store.set("cd", all) }   // les 8 derniers graphiques ouverts sont gardés
       return drawChart(first);
     }
   } catch { if (candles.k === k) { candles.err = true; candles.t = now } }
@@ -329,7 +329,10 @@ async function olderCandles() {
   const k = candles.k, f = candles.list[0]?.t; if (!f || candles.end || candles.more) return; candles.more = true;
   try {
     const d = mapC(await post({ type: "candleSnapshot", req: { coin: ticket.coin, interval: iv, startTime: Math.max(0, f - 500 * IV[iv]), endTime: f - 1 } }, 29, true, net())).filter(x => x.t < f);
-    if (candles.k === k) { if (!d.length) candles.end = true; else { candles.list = [...d, ...candles.list]; drawChart(false) } }
+    if (candles.k === k) {   // la liste a pu être remplacée pendant la lecture : on ne garde que ce qui est plus ancien que sa première bougie actuelle
+      const f2 = candles.list[0]?.t ?? Infinity, dd = d.filter(x => x.t < f2);
+      if (!d.length) candles.end = true; else if (dd.length) { candles.list = [...dd, ...candles.list]; drawChart(false) }
+    }
   } catch {} finally { candles.more = false }
 }
 function putCandle(x) {
@@ -350,13 +353,13 @@ function mountChart() {   // le même graphique est conservé d'un affichage à 
     const vol = chart.addSeries(HistogramSeries, { priceScaleId: "v", priceFormat: { type: "volume" }, lastValueVisible: false, priceLineVisible: false }); chart.priceScale("v").applyOptions({ scaleMargins: { top: .84, bottom: 0 } });
     const lines = EMAS.map(([, color]) => chart.addSeries(LineSeries, { color, lineWidth: 1, lastValueVisible: false, priceLineVisible: false, crosshairMarkerVisible: false }));
     ch = { el, chart, candle, vol, lines, marks: [], sig: "", k: "" };
-    chart.timeScale().subscribeVisibleLogicalRangeChange(r => { if (r && r.from < 15) olderCandles() });
+    chart.timeScale().subscribeVisibleLogicalRangeChange(r => { if (r && r.from < 15 && Date.now() > (ch.quiet || 0)) olderCandles() });   // pas pendant la mise en place du graphique
     chart.subscribeCrosshairMove(p => { ch.hover = p.time ? candles.list.find(x => ct(x.t) === p.time) : null; legend() });
   }
   if (ch.el.parentElement !== slot) slot.prepend(ch.el);
 }
 function drawChart(reset) {
-  mountChart(); if (!ch) return;
+  mountChart(); if (!ch) return; if (reset) ch.quiet = Date.now() + 700;
   const m = market(ticket.coin), l = candles.k === cKey() ? candles.list : [], r = reset ? null : ch.chart.timeScale().getVisibleRange();
   const d = m ? decOf(m) : 2; ch.candle.applyOptions({ priceFormat: { type: "custom", minMove: 10 ** -d, formatter: v => nf(v, d) } });
   ch.k = candles.k; ch.candle.setData(l.map(cndl)); ch.vol.setData(l.map(vbar)); ch.lines.forEach((s, i) => s.setData(ema ? emaOf(l, EMAS[i][0]) : []));
@@ -385,8 +388,11 @@ let ticket = { coin: store.get("coin", "BTC"), side: 1, type: "market", unit: st
 async function selectCoin(c) {
   if (c !== ticket.coin) { Object.assign(ticket, { coin: c, px: "", trig: "", tp: "", sl: "", s0: "", s1: "", lev: "", size: "", pct: 0, act: "" }); aad = null; grp = 0; book2 = { coin: "", b: [], a: [], t: 0 }; tape = { coin: "", l: [] }; store.set("coin", c) }
   const k = cur().mk[dexOf(c)];
-  if (!k || k.old || Date.now() - k.t > 6e4) { try { await loadMarkets(dexOf(c)); mkErr = market(c) ? "" : "Ce marché n'existe pas sur ce réseau." } catch { mkErr = "Hyperliquid ne répond pas. Touche Actualiser pour réessayer." } }
-  if (c === ticket.coin) { const m = market(c); if (m?.spot && !SPOT.includes(ticket.type)) ticket.type = "market"; render(true); feeds(); loadAad(); loadCandles() }
+  if (!k || k.old || Date.now() - k.t > 6e4) {
+    if (market(c) && route() === "ordre") { feeds(); loadCandles() }   // prix en direct et graphique partent tout de suite, sans attendre la liste fraîche des marchés
+    try { await loadMarkets(dexOf(c)); mkErr = market(c) ? "" : "Ce marché n'existe pas sur ce réseau." } catch { mkErr = "Hyperliquid ne répond pas. Touche Actualiser pour réessayer." }
+  }
+  if (c === ticket.coin) { const m = market(c); if (m?.spot && !SPOT.includes(ticket.type)) ticket.type = "market"; render(true); feeds(); loadAad(); loadCandles(true) }
 }
 async function loadAad() {   // levier actuel et marge disponible sur ce marché
   const c = ticket.coin; if (!cfg.addr || market(c)?.spot) return;
