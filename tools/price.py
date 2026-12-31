@@ -2,6 +2,8 @@
 # Surveille en continu (flux en direct d'Hyperliquid) le prix des marchés où il y a du volume, et les titres de Tree News (flux gratuit, sans clé).
 # Envoie une notification de l'app quand un marché bouge fort ET qu'une news y est associée : une dépêche, ou (hors BTC et ETH) un titre qui cite
 # ce marché sans se contenter de commenter le prix, publiés dans les dix minutes avant le mouvement ou les trois minutes après. Sans news, pas d'alerte.
+# Suite d'une dépêche : si une dépêche cite un marché suivi et que ce marché s'écarte ensuite d'au moins DRIFT % (× sa volatilité) du prix qu'il avait
+# à la dépêche, dans les 30 minutes, l'alerte part aussi, même si la hausse ou la baisse est progressive.
 # Une même news n'est jamais envoyée deux fois : une relance ou un autre marché qui bouge ensuite ne part que si une autre news y est associée.
 # Mouvement fort, pour le BTC : au moins FAST % en une minute, ou au moins SLOW % en cinq minutes. Pour les autres marchés, ces seuils sont multipliés
 # par leur volatilité habituelle comparée à celle du BTC. Un quart d'heure de silence par marché et par sens ensuite, avec une seule relance si le
@@ -35,6 +37,7 @@ STRICT = {"BTC", "ETH"}        # marchés dont tout le monde parle en permanence
 COMMENT = re.compile(r"\b(price|prices|falls?|fell|drops?|dropped|plunges?|plummets?|slides?|slips?|sinks?|sank|crash(es|ed)?|tumbles?|dips?|surges?|soars?|jumps?|rall(y|ies|ied)|spikes?|climbs?|rebounds?|reclaims?|recovers?|liquidat\w*|sell-?off|all-time high)\b|[+-]\d+(\.\d+)? ?%|\b\d+(\.\d+)? ?% (up|down|gain|drop|loss)", re.I)   # un titre qui commente le prix raconte le mouvement, il ne l'explique pas
 RECENT = 10 * 60               # news associée : publiée dans les 10 minutes avant le mouvement…
 AFTER = 3 * 60                 # … ou dans les 3 minutes après (l'alerte part alors à l'arrivée de la news)
+DRIFT, FOLLOW = 1.0, 30 * 60   # suite d'une dépêche qui cite un marché : alerte si ce marché s'écarte d'au moins DRIFT % (BTC ; × volatilité pour les autres) de son prix à la dépêche, dans les 30 minutes
 
 SERVER = os.environ.get("SERVER") == "1"   # lancé par tools/server.py sur le serveur permanent
 LAST = {"px": 0.0, "news": 0.0}   # heure du dernier prix reçu et de la dernière connexion au flux de news : lus par le serveur pour dire s'il tourne bien
@@ -92,6 +95,32 @@ class Market:
         o = [(c, x.drift(d, t)) for c, x in self.det.items() if c != coin]
         a["others"] = [(c, m) for c, (m, h) in sorted(o, key=lambda y: -y[1][1]) if h >= 0.5][:3]   # les autres marchés qui bougent dans le même sens
         return a
+    def after(self, coin, t, px, ref, t0):
+        """Suite d'une dépêche parue à l'heure t0, quand le marché valait ref : rend l'alerte s'il s'en est écarté d'au moins DRIFT % (× sa volatilité), sinon None."""
+        while self.log and t - self.log[0] > 3600: self.log.popleft()
+        det = self.det[coin]; move = (px / ref - 1) * 100; d = 1 if move > 0 else -1; k = "up" if d > 0 else "down"; prev = det.last.get(k)
+        if abs(move) < DRIFT * det.fast / FAST * (1 + BUSY * len(self.log)): return None
+        if prev and t - prev["t"] < SILENCE: return None   # ce mouvement vient d'être annoncé
+        if coin != "BTC" and t - self.sent.get(("BTC", d), 0) < GROUP: return None   # le BTC vient d'être annoncé dans ce sens : ce marché suit
+        det.last[k] = {"t": t, "ref": ref, "more": False, "pct": abs(move)}; self.sent[("BTC" if coin == "BTC" else "ALT", d)] = t; self.log.append(t)
+        return {"d": d, "pct": move, "secs": max(1, round(t - t0)), "from": ref, "px": px, "kind": "move", "coin": coin, "others": []}
+
+class Follow:
+    """Dépêches à suivre : marché -> {"t", "px", "end", "h"}. add() ouvre une fenêtre de 30 minutes pour chaque marché suivi que la dépêche cite ; get() rend la fenêtre encore ouverte."""
+    def __init__(self, old=None):
+        self.w = {}
+        for c, v in (old.items() if isinstance(old, dict) else ()):
+            try: h = v["h"]; self.w[str(c)] = {"t": float(v["t"]), "px": float(v["px"]), "end": float(v["end"]), "h": (float(h[0]), int(h[1]), str(h[2]), str(h[3]), {str(x) for x in h[4]})}
+            except Exception: pass
+    def add(self, h, now, px):   # px : marché -> dernier prix connu
+        if h[1] != 1: return
+        for c, p in px.items():
+            if alias(c) in h[4] and p > 0 and (c not in self.w or now > self.w[c]["end"]): self.w[c] = {"t": now, "px": p, "end": now + FOLLOW, "h": h}
+    def get(self, c, now):
+        w = self.w.get(c)
+        if w and now > w["end"]: del self.w[c]; return None
+        return w
+    def dump(self): return {c: {"t": w["t"], "px": w["px"], "end": w["end"], "h": list(w["h"][:4]) + [sorted(w["h"][4])]} for c, w in self.w.items()}
 
 def clean(s, n=140):
     s = re.sub(r"https?://\S+", " ", str(s)); s = "".join(c if c.isprintable() else " " for c in s); s = re.sub(r"^\s*\[[^\]]{1,4}\]\s*", "", s)
@@ -211,6 +240,7 @@ async def watch(until):
     last = old.get("last") if isinstance(old.get("last"), dict) and all(isinstance(v, dict) and set(v) <= {"up", "down"} for v in old["last"].values()) else {}
     mk = Market(ks, last); pts = old.get("pts") if isinstance(old.get("pts"), dict) else {}
     for c, det in mk.det.items(): det.pts.extend((t, px) for t, px in pts.get(c) or [] if 0 < time.time() - t <= 300)   # prix des cinq dernières minutes, gardés d'une exécution à l'autre : un mouvement pendant le relais est vu à la reprise
+    follow = Follow(old.get("follow")); news = News(); news.used.extend(u for u in (old.get("used") if isinstance(old.get("used"), list) else []) if isinstance(u, str))   # gardés d'une exécution à l'autre : fenêtres ouvertes, news déjà envoyées
     def show(): print("Prix : marchés suivis et seuils (%% en 1 min, %% en 5 min) : %s" % ", ".join("%s %.1f/%.1f" % (c, d.fast, d.slow) for c, d in mk.det.items()), flush=True)
     show()
     def save():
@@ -220,7 +250,7 @@ async def watch(until):
             for p in det.pts:
                 if not keep or p[0] - keep[-1][0] >= 5: keep.append(p)
             out[c] = keep
-        try: json.dump({"last": {c: d.last for c, d in mk.det.items()}, "pts": out, "ks": ks, "ks_t": ks_t}, open(STATE + ".tmp", "w")); os.replace(STATE + ".tmp", STATE)
+        try: json.dump({"last": {c: d.last for c, d in mk.det.items()}, "pts": out, "ks": ks, "ks_t": ks_t, "follow": follow.dump(), "used": list(news.used)}, open(STATE + ".tmp", "w")); os.replace(STATE + ".tmp", STATE)
         except Exception: pass
     async def refresh():   # volatilités recalculées toutes les 12 heures, en arrière-plan : la surveillance démarre tout de suite avec les valeurs gardées
         nonlocal ks, ks_t
@@ -234,7 +264,7 @@ async def watch(until):
             show(); save(); return
     mute = [0.0, ""]   # aucune alerte de prix jusqu'à cette heure, et la dépêche qui l'a décidé
     pending = {}   # marché -> (alerte, heure) : mouvement détecté sans news associée, gardé 3 minutes au cas où elle arrive
-    back = 1; beat = 0; saved = 0; news = News(); hot = {}   # hot : marché -> (seconde notification possible jusqu'à cette heure, titre de l'alerte)
+    back = 1; beat = 0; saved = 0; hot = {}   # hot : marché -> (seconde notification possible jusqu'à cette heure, titre de l'alerte)
     async def backup(http):   # tâche GitHub seulement : toutes les 45 secondes, regarde si le serveur permanent tourne ; si oui, rien n'est envoyé d'ici
         try: url = json.load(open(os.path.join(ROOT, "push.json"))).get("server")
         except Exception: url = None
@@ -261,12 +291,13 @@ async def watch(until):
                         now = time.time()
                         if macro(d):
                             t = d.get("time"); age = now - t / 1000 if isinstance(t, (int, float)) and not isinstance(t, bool) else 0
-                            if age < 120: mute[0] = now + MUTE; mute[1] = parse(d)[2][:80]; hot.clear(); pending.clear(); print("News : publication à heure fixe (%s) - alertes de prix suspendues %d minutes" % (mute[1], MUTE // 60), flush=True)
+                            if age < 120: mute[0] = now + MUTE; mute[1] = parse(d)[2][:80]; hot.clear(); pending.clear(); follow.w.clear(); print("News : publication à heure fixe (%s) - alertes de prix suspendues %d minutes" % (mute[1], MUTE // 60), flush=True)
                             continue
                         h = news.add(d, now)
                         if not h: continue
                         if h[1] == 1: print("News : %s - %s" % (h[2], h[3]), flush=True)
                         if news.sent(h): continue   # reprise d'une news déjà envoyée
+                        if now >= mute[0]: follow.add(h, now, {c: det.pts[-1][1] for c, det in mk.det.items() if det.pts and now - det.pts[-1][0] < 30})   # dépêche qui cite un marché suivi : son prix est noté, pour 30 minutes
                         for x in [x for x, (_, t) in pending.items() if now - t > AFTER]: pending.pop(x)
                         ready = [c for c in pending if now - h[0] <= RECENT and assoc(h[1:], c)]   # des mouvements attendaient leur news : elle arrive, l'alerte part (une seule, pour le marché le plus concerné)
                         who = [c for c, (end, _) in hot.items() if now <= end and now - h[0] <= RECENT and assoc(h[1:], c)]
@@ -312,6 +343,12 @@ async def watch(until):
                             n = await loop.run_in_executor(None, send, title, body, c)
                             print("Prix : %s - %s - envoyée à %d appareil(s) en %.1f s" % (title, body.replace("\n", " / "), n, time.time() - now), flush=True)
                             save(); saved = now
+                        w = None if a or now < mute[0] else follow.get(c, now)   # suite d'une dépêche : le marché qu'elle cite s'est-il écarté de son prix d'alors ?
+                        if w and news.sent(w["h"]): follow.w.pop(c, None); w = None   # cette dépêche est déjà partie avec une autre alerte
+                        f = mk.after(c, now, px, w["px"], w["t"]) if w else None
+                        if f:
+                            follow.w.pop(c, None); title, body = text(f, w["h"], now); news.use(w["h"]); n = await loop.run_in_executor(None, send, title, body, c)
+                            print("Prix : %s - %s - suite de dépêche, envoyée à %d appareil(s)" % (title, body.replace("\n", " / "), n), flush=True); save(); saved = now
                         if now - saved > 20: save(); saved = now
                         if now - beat > 600 and c == "BTC": beat = now; print("Prix BTC : %s $" % usd(px), flush=True)
             except Exception as e:
