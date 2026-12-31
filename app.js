@@ -108,25 +108,32 @@ const pos = cache.pos; let posT = cache.t, posLoading = false, errT = "";   // p
 async function loadPos(addr, dex, first) {
   pos[addr + "|" + dex] = mapPos(await post({ type: "clearinghouseState", user: addr, ...(dex ? { dex } : {}) }, 2, first));
 }
-const wanted = a => ["", "xyz", ...(dexs[a] || [])];
+// Économie de requêtes : le dex xyz n'est relu chaque minute que pour les comptes qui y ont une position (ou un ordre récent) ; pour les autres, toutes les 10 minutes.
+const xyzOn = new Set(); let xyzT = 0;
+const wanted = (a, slow) => ["", ...(slow || xyzOn.has(a) || (pos[a + "|xyz"] || []).length ? ["xyz"] : []), ...(dexs[a] || [])];
 async function refreshPos() {
   if (posLoading) return; posLoading = true; stamp();
-  const jobs = traders.flatMap(t => t.accts.flatMap(a => wanted(a).map(d => loadPos(a, d))));
+  const slow = Date.now() - xyzT > 6e5, jobs = traders.flatMap(t => t.accts.flatMap(a => wanted(a, slow).map(d => loadPos(a, d))));
   const r = await Promise.allSettled(jobs), fail = r.filter(x => x.status === "rejected").length;
-  if (fail < jobs.length) { posT = Date.now(); store.set("snap", { t: posT, pos }) }
-  posLoading = false;
+  if (fail < jobs.length) { posT = Date.now(); if (slow) xyzT = posT; store.set("snap", { t: posT, pos }) }
+  posLoading = false; if (fail < jobs.length) refreshFills();   // les ordres ne sont relus que pour les comptes dont les positions viennent de changer
   errT = fail === jobs.length ? "Hyperliquid ne répond pas. " + (posT ? "Les positions affichées datent de " + hm(posT) + "." : "Vérifie ta connexion, puis touche Actualiser.") : fail ? "Certains comptes n'ont pas répondu : leurs positions peuvent dater du relevé précédent." : "";
   render();
 }
-// une fois par jour : cherche des positions sur les autres marchés HIP-3
+// une fois par jour : cherche des positions sur les autres marchés HIP-3. Un compte toutes les 8 secondes, pour ne pas prendre le budget du reste ; reprend où il s'est arrêté si l'app est fermée entre-temps.
 async function scanDexs() {
   if (Date.now() - store.get("scan", 0) < DAY) return;
-  const list = (await post({ type: "perpDexs" }, 20)).filter(Boolean).map(d => d.name).filter(n => n !== "xyz");
-  for (const a of traders.flatMap(t => t.accts)) await Promise.allSettled(list.map(async d => {
-    await loadPos(a, d); if (pos[a + "|" + d].length) addDex(a, d); else if (!(dexs[a] || []).includes(d)) delete pos[a + "|" + d];
-  }));
-  store.set("scan", Date.now()); render();
+  const list = (await post({ type: "perpDexs" }, 20)).filter(Boolean).map(d => d.name).filter(n => n !== "xyz"), accts = traders.flatMap(t => t.accts);
+  for (let i = Math.min(store.get("scanI", 0), accts.length); i < accts.length; i++) {
+    while (document.hidden) await new Promise(r => setTimeout(r, 5e3));
+    const a = accts[i]; await Promise.allSettled(list.map(async d => {
+      await loadPos(a, d); if (pos[a + "|" + d].length) addDex(a, d); else if (!(dexs[a] || []).includes(d)) delete pos[a + "|" + d];
+    }));
+    store.set("scanI", i + 1); await new Promise(r => setTimeout(r, 8e3));
+  }
+  store.set("scan", Date.now()); store.set("scanI", 0); render();
 }
+
 function addDex(a, d) { if (d && d !== "xyz" && !(dexs[a] ||= []).includes(d)) { dexs[a].push(d); store.set("dexs", dexs) } }
 
 // ---------- exécutions des traders sur 24 h ----------
@@ -139,17 +146,27 @@ async function loadFills(a, first) {
   let st = had.length ? had.at(-1).time : from, all = had.filter(f => f.time >= from), n = 0;
   for (; n < 8; n++) {
     const b = await post({ type: "userFillsByTime", user: a, startTime: Math.floor(st), aggregateByTime: true }, 20, first); used.push([Date.now(), b.length / 20]);
-    for (const f of b) if (!ids.has(f.tid)) { ids.add(f.tid); if (isPerp(f.coin)) { all.push({ tid: f.tid, coin: f.coin, time: f.time, side: f.side, px: +f.px, sz: +f.sz, sp: +f.startPosition, pnl: +f.closedPnl }); if (f.coin.includes(":")) addDex(a, f.coin.split(":")[0]) } }
+    for (const f of b) if (!ids.has(f.tid)) { ids.add(f.tid); if (isPerp(f.coin)) { all.push({ tid: f.tid, coin: f.coin, time: f.time, side: f.side, px: +f.px, sz: +f.sz, sp: +f.startPosition, pnl: +f.closedPnl }); if (f.coin.includes(":")) addDex(a, f.coin.split(":")[0]);
+      if (f.coin.startsWith("xyz:") && !xyzOn.has(a)) { xyzOn.add(a); loadPos(a, "xyz").then(() => later(), () => {}) } } }   // ordre récent sur xyz : ses positions xyz sont relues tout de suite, puis chaque minute
     if (b.length < 2000) break; st = b.at(-1).time;
   }
   n === 8 ? partial.add(a) : partial.delete(a);
-  fills[a] = all;
+  fills[a] = all; fillAt[a] = Date.now();
 }
-async function refreshFills() {
+// Économie de requêtes : les ordres d'un compte ne sont relus que si ses positions ont changé depuis la dernière lecture (ou si une notification vient d'arriver pour ce trader).
+// Filet de sécurité : à chaque passage, les 3 comptes lus depuis le plus longtemps sont relus aussi, donc tous en un quart d'heure. Tous d'un coup au premier lancement et sur « Actualiser ».
+const sigOf = a => Object.entries(pos).filter(([k]) => k.startsWith(a + "|")).flatMap(([k, l]) => l.map(p => k.slice(a.length + 1) + ":" + p.c + ":" + p.sz)).sort().join(",");
+let fsig = store.get("fsig", {}), rollT = 0; const fillAt = {};
+async function refreshFills(all) {
   if (fillsLoading) return; fillsLoading = true; fillsReady = 0;
-  const hot = new Set(inbox.filter(x => Date.now() - x.t < 9e5).map(noteId)), l = traders.slice().sort((x, y) => hot.has(y.id) - hot.has(x.id)).flatMap(t => t.accts);   // les traders d'une notification reçue dans le quart d'heure sont relus en premier
-  await Promise.allSettled(l.map(a => loadFills(a).finally(() => { fillsReady++; if (route() === "trades" || fillsReady === l.length) later() })));
-  fillsLoading = false; fillsT = Date.now(); mergeFeed(); render();
+  const hot = new Map(); for (const x of inbox) if (Date.now() - x.t < 9e5) hot.set(noteId(x), Math.max(hot.get(noteId(x)) || 0, x.t));   // trader -> heure de sa dernière notification, dans le quart d'heure
+  const by = traders.slice().sort((x, y) => hot.has(y.id) - hot.has(x.id));   // ces traders passent en premier
+  const full = all === true || deep || !Object.keys(fsig).length, every = by.flatMap(t => t.accts);
+  const old = new Set(!posT || Date.now() - rollT < 5e4 ? [] : every.slice().sort((x, y) => (fillAt[x] || 0) - (fillAt[y] || 0)).slice(0, 3).filter(a => Date.now() - (fillAt[a] || 0) > 6e4));
+  if (old.size) rollT = Date.now();
+  const l = by.flatMap(t => t.accts.filter(a => full || old.has(a) || !(a in fsig) || sigOf(a) !== fsig[a] || hot.get(t.id) > (fillAt[a] || 0)));
+  await Promise.allSettled(l.map(a => { const s = sigOf(a); return loadFills(a).then(() => { fsig[a] = s; store.set("fsig", fsig) }).finally(() => { fillsReady++; if (route() === "trades" || fillsReady === l.length) later() }) }));
+  fillsLoading = false; fillsT = Date.now(); mergeFeed(); if (l.length) render();
 }
 let tick; function later() { clearTimeout(tick); tick = setTimeout(() => { mergeFeed(); render() }, 400) }
 
@@ -793,7 +810,7 @@ async function loadInbox() {
   try {
     const r = await (await caches.open("meta")).match("notifs"), l = r ? await r.json() : [];
     const ok = (Array.isArray(l) ? l : []).filter(x => x && typeof x.t === "number" && typeof x.title === "string" && typeof x.body === "string").slice(0, 60);
-    if (JSON.stringify(ok) !== JSON.stringify(inbox)) { inbox = ok; if (route() === "trades") render() }
+    if (JSON.stringify(ok) !== JSON.stringify(inbox)) { inbox = ok; if (route() === "trades") render(); if (posT) refreshFills() }   // une notification vient d'arriver : les ordres de ce trader sont relus tout de suite
   } catch {}
 }
 // Lit le texte d'une notification de trade (rédigé par tools/watch10.py) pour l'afficher comme les lignes calculées. Rend null si le texte n'a pas la forme attendue.
@@ -911,7 +928,7 @@ function vTrader(t) {
   <h2>Win rate</h2>${vStats(t)}
   <h2>${ps.length ? plur(ps.length, "position") : "Positions"}</h2>${ps.map(p => posCard(p, `<button class="txt" data-copy="${esc(p.a)}|${esc(p.c)}">Copier cette position</button>`, t.accts.length > 1 ? `<div style="grid-column:span 2"><dt>Compte</dt><dd>${p.a === t.accts[0] ? "principal" : short(p.a)}</dd></div>` : "")).join("") || `<p class="mut">Aucune position ouverte.</p>`}
   <h2>Ordres en attente de 1 M$ et plus</h2>${vOrders(t)}
-  <h2>Nouveaux trades</h2>${ms.map(e => tradeRow(e, false)).join("") || `<p class="mut">${fills[t.accts[0]] ? "Aucun nouveau trade de 1 M$ ou plus ces derniers jours." : "Lecture des ordres…"}</p>`}
+  <h2>Nouveaux trades</h2>${ms.map(e => tradeRow(e, false)).join("") || `<p class="mut">${fillsT || fills[t.accts[0]] ? "Aucun nouveau trade de 1 M$ ou plus ces derniers jours." : "Lecture des ordres…"}</p>`}
   <h2>Nom affiché</h2><form id="ren"><input id="newname" value="${esc(names[t.id] || "")}" placeholder="${esc(name(t))}" aria-label="Nom affiché" autocomplete="off"><button class="act">Enregistrer le nom</button></form>
   <a class="txt" href="https://hypurrscan.io/address/${t.accts[0]}" target="_blank" rel="noopener">Voir sur Hypurrscan</a>${t.mine ? `<button class="txt short" id="del">Ne plus suivre</button>` : ""}`;
 }
@@ -1100,7 +1117,7 @@ function btcLink() {   // une notification de gros mouvement ouvre #ordre:MARCHE
 function enter() { const r = route(); feeds(); if (r === "compte" || r === "ordre" || r === "reglages") loadMe(!me.t || Date.now() - me.t > 6e4); if (r === "ordre") selectCoin(ticket.coin); else if (r === "choix") openPicker(); }
 addEventListener("hashchange", () => { btcLink(); closeSheet(); render(true); enter() });
 if ("serviceWorker" in navigator) navigator.serviceWorker.addEventListener("message", e => { if (e.data?.inbox) loadInbox(); if (e.data?.ready) maybeUpdate(); const o = e.data?.open; if (typeof o === "string" && (o === "#trades" || /^#ordre:[A-Za-z0-9]{1,12}$/.test(o)) && location.hash !== o) location.hash = o });   // notification touchée alors que l'app est déjà ouverte
-$("refresh").onclick = () => { const r = route(); if (r === "compte" || r === "reglages") { softT = 0; loadMe(true) } else if (r === "choix") { mkErr = ""; cur().mk = {}; stamp(); openPicker() } else if (r === "ordre") { delete cur().mk[dexOf(ticket.coin)]; selectCoin(ticket.coin) } else { refreshPos(); refreshFills() } };
+$("refresh").onclick = () => { const r = route(); if (r === "compte" || r === "reglages") { softT = 0; loadMe(true) } else if (r === "choix") { mkErr = ""; cur().mk = {}; stamp(); openPicker() } else if (r === "ordre") { delete cur().mk[dexOf(ticket.coin)]; selectCoin(ticket.coin) } else { refreshPos(); refreshFills(true) } };
 function setFav(c) { favs = favs.includes(c) ? favs.filter(x => x !== c) : [...favs, c]; store.set("favs", favs) }
 $("view").addEventListener("click", e => {
   const bk = e.target.closest(".bk .br"); if (bk?.dataset.px) { const m = market(ticket.coin), p = raw(rp(+bk.dataset.px, m)); if (ticket.type === "scale") ticket.type = "limit"; if (needTrig() && !needPx()) ticket.trig = p; else { if (!needPx()) ticket.type = "limit"; ticket.px = p } $("tform").innerHTML = vForm(); return calc() }
@@ -1331,7 +1348,7 @@ document.addEventListener("visibilitychange", () => { if (document.hidden) hidde
 // ---------- rythme : seulement quand l'app est à l'écran ----------
 setInterval(() => { loadStats();   // suivi : positions toutes les minutes, ordres toutes les 2 minutes
   if (document.hidden || ownRoutes.includes(route())) return;
-  if (Date.now() - posT > 6e4) refreshPos(); if (fillsT && Date.now() - fillsT > 12e4) refreshFills();
+  if (Date.now() - posT > 6e4) refreshPos();   // refreshPos relance lui-même la lecture des ordres des comptes qui ont bougé
 }, 5e3);
 setInterval(() => {   // secours si le flux en direct est coupé : prix toutes les 3 secondes
   const c = ticket.coin; if (document.hidden || route() !== "ordre" || !market(c)) return;
@@ -1342,9 +1359,9 @@ setInterval(() => { if (!document.hidden && route() === "ordre") { paintHead(); 
 setInterval(() => { if (!document.hidden && route() === "choix") for (const d of ["", "xyz"]) if (cur().mk[d]) refreshMids(d).then(paintPick, () => {}) }, 6e3);
 let n10 = 0;
 setInterval(() => { if (!document.hidden && cfg.addr && ["compte", "ordre"].includes(route())) loadMe(++n10 % 6 === 0) }, 1e4);   // compte toutes les 10 secondes
-document.addEventListener("visibilitychange", () => { if (document.hidden) return; loadInbox(); maybeUpdate(); enter(); if (!ownRoutes.includes(route()) && Date.now() - posT > 15e3) { refreshPos(); if (fillsT) refreshFills() } });
+document.addEventListener("visibilitychange", () => { if (document.hidden) return; loadInbox(); maybeUpdate(); enter(); if (!ownRoutes.includes(route()) && Date.now() - posT > 15e3) refreshPos() });
 
 btcLink(); lockInit(); render(true); enter(); pushInit(); loadInbox(); setTimeout(maybeUpdate, 2500);
 fetch(LINKS).then(r => r.json()).then(j => { store.set("links", j.liens || []); buildTraders(j.liens || []) }).catch(() => {})
   .finally(async () => { if (ownRoutes.includes(route())) await new Promise(r => setTimeout(r, 4e3));   // ton compte d'abord, le suivi des traders ensuite
-    await refreshPos(); await refreshFills(); scanDexs().catch(() => {}) });
+    await refreshPos(); scanDexs().catch(() => {}) });
