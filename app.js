@@ -521,7 +521,9 @@ const hms = t => new Date(t).toLocaleTimeString("fr-FR");
 const dhm = t => new Date(t).toLocaleString("fr-FR", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 const side = d => d > 0 ? "long" : "short";
 const short = a => a.slice(0, 6) + "…" + a.slice(-4);
-const name = t => names[t.id] || (t.id.startsWith("#") ? "Trader " + t.id : t.mine ? short(t.accts[0]) : t.id);
+const BY_WR = new Set(["#20"]);   // ces traders sont nommés par leur seul win rate (« 33 % ») au lieu de leur numéro, ici et dans les notifications (tools/alerts.py)
+const byWr = t => BY_WR.has(t.id) && !names[t.id] && !!statOf(t);
+const name = t => names[t.id] || (byWr(t) ? wrOf(statOf(t)) + " %" : t.id.startsWith("#") ? "Trader " + t.id : t.mine ? short(t.accts[0]) : t.id);
 const coin = c => c.includes(":") ? c.split(":")[1] : dexOf(c) === "spot" ? market(c)?.label || c : c;
 const pair = m => coin(m.name) + (m.spot ? "/" : "-") + quote(m), tagOf = m => m.spot ? "Spot" : m.max + "x";
 const plur = (n, w) => n + " " + w + (n > 1 ? "s" : "");
@@ -773,7 +775,7 @@ function vTraders() {
   <div class="ends"><div class="short"><b>${usd(S)}</b>en short</div><div class="long"><b>${usd(L)}</b>en long</div></div>
   <p class="cnt">Sur ${plur(d.length, "trader")} : ${cnt}</p>${top ? `<p class="mut">${top}. Le détail est dans « Par marché ».</p>` : ""}
   ${tv("traders")}${seg("sort", sort, [["taille", "Taille"], ["pnl", "PnL latent"], ["win", "Win rate"], ["rang", "Classement"]])}
-  ${b.map(({ t, ps, L, S, u }) => `<a class="row" href="#t-${traders.indexOf(t)}"><div class="l1"><b>${esc(name(t))}${statOf(t) ? `<span class="wr">win rate ${wrOf(statOf(t))} %${statOf(t).n < 10 ? ` sur ${statOf(t).n}` : ""}</span>` : ""}</b><span>${ps.length ? usd(L + S) : ""}</span></div>
+  ${b.map(({ t, ps, L, S, u }) => `<a class="row" href="#t-${traders.indexOf(t)}"><div class="l1"><b>${esc(name(t))}${statOf(t) && !byWr(t) ? `<span class="wr">win rate ${wrOf(statOf(t))} %${statOf(t).n < 10 ? ` sur ${statOf(t).n}` : ""}</span>` : ""}</b><span>${ps.length ? usd(L + S) : ""}</span></div>
   ${ps.length ? `<div class="fly" aria-hidden="true"><i class="s" style="width:${S ? `max(2px,${100 * S / max}%)` : 0}"></i><i class="l" style="width:${L ? `max(2px,${100 * L / max}%)` : 0};grid-column:2"></i></div>
   <div class="l2"><span>${ps.slice(0, 2).map(p => `${esc(coin(p.c))} <span class="${cls(p.sz)}">${side(p.sz)}</span>`).join(", ")}${ps.length > 2 ? ` et ${ps.length - 2} de plus` : ""}</span><span class="${cls(u)}">${sgn(u)}</span></div>` : `<div class="l2"><span>Aucune position ouverte</span><span></span></div>`}</a>`).join("")}
   <h2>Ajouter un trader</h2><form id="add"><input id="addr" placeholder="Adresse 0x…" aria-label="Adresse Hyperliquid" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off"><input id="nick" placeholder="Nom (facultatif)" aria-label="Nom du trader" autocomplete="off"><p class="short" id="adderr" role="alert" hidden></p><button class="act">Suivre ce trader</button></form>
@@ -805,7 +807,8 @@ async function maybeUpdate() {
 }
 // notifications reçues sur cet appareil, gardées par sw.js : affichées tout de suite en tête de l'écran Alertes
 let inbox = [];
-const noteId = x => (/^Trader (#\d+)/.exec(x.title) || /^(0x[0-9a-fA-F]{4})/.exec(x.title) || [])[1] || "", noteCoin = x => (/\b(?:LONG|SHORT) ([A-Za-z0-9:]{1,24})/.exec(x.body) || [])[1] || "";
+// who : identifiant du trader joint par tools/alerts.py, pour les notifications dont le titre ne porte pas son numéro
+const noteId = x => /^(#\d{1,3}|0x[0-9a-fA-F]{4})$/.test(x.who || "") ? x.who : (/^Trader (#\d+)/.exec(x.title) || /^(0x[0-9a-fA-F]{4})/.exec(x.title) || [])[1] || "", noteCoin = x => (/\b(?:LONG|SHORT) ([A-Za-z0-9:]{1,24})/.exec(x.body) || [])[1] || "";
 async function loadInbox() {
   try {
     const r = await (await caches.open("meta")).match("notifs"), l = r ? await r.json() : [];

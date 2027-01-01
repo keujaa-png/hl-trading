@@ -11,7 +11,7 @@ const keep = d => line = line.then(() => keep1(d));   // l'une après l'autre : 
 async function keep1(d) {
   try {
     const c = await caches.open("meta"), r = await c.match("notifs"), l = r ? await r.json() : [];
-    l.unshift({ t: Date.now(), title: String(d.title || "").slice(0, 120), body: String(d.body || "").slice(0, 600), url: String(d.url || "").slice(0, 40) });
+    l.unshift({ t: Date.now(), title: String(d.title || "").slice(0, 120), body: String(d.body || "").slice(0, 600), url: String(d.url || "").slice(0, 40), who: /^(#\d{1,3}|0x[0-9a-fA-F]{4})$/.test(d.who) ? d.who : undefined });   // who : le trader, quand le titre ne le nomme pas par son numéro
     await c.put("notifs", new Response(JSON.stringify(l.slice(0, 60))));
     for (const w of await self.clients.matchAll({ type: "window", includeUncontrolled: true })) w.postMessage({ inbox: 1 });
   } catch {}

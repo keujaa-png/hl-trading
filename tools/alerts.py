@@ -112,9 +112,17 @@ def thresholds():   # seuil par trader, d'après la valeur des comptes publiée 
         i = gh("/issues/%d" % CFG["stats"]); st["eq_t"] = time.time(); d = json.loads(re.search(r"```json\n(.*?)\n```", i.get("body") or "", re.S).group(1))
         if i["user"]["login"] != "github-actions[bot]": raise ValueError("auteur inattendu")
         st["eq"] = {k: float(v) for k, v in d["eq"].items() if float(v) >= 0}
+        st["wr"] = {k: round(100 * int(v["w"]) / int(v["n"])) for k, v in (d.get("traders") or {}).items() if isinstance(v, dict) and int(v.get("n") or 0) > 0 and 0 <= int(v.get("w") or 0) <= int(v["n"])}   # win rate de chaque trader, en %
     except StopIteration: pass
     except Exception as e: print("Valeur des comptes illisible (%s) : %s." % (type(e).__name__, "dernières valeurs connues" if st.get("eq") else "seuils fixes"))
     return {lab: [max(FLOOR, PCT * v), v] for lab, v in (st.get("eq") or {}).items()}
+
+BY_WR = {"#20"}   # ces traders sont nommés par leur seul win rate (« 33 % ») dans le titre des notifications, comme dans l'app (app.js, BY_WR)
+def shown(label, wr=None):
+    """Nom du trader dans le titre d'une notification."""
+    wr = (st.get("wr") or {}) if wr is None else wr
+    if label in BY_WR and label in wr: return "%d %%" % wr[label]
+    return "Trader " + label if label.startswith("#") else label
 
 def watch():   # lignes d'alerte déjà rédigées
     before = open(WATCH_STATE).read() if os.path.exists(WATCH_STATE) else None
@@ -230,9 +238,9 @@ print("Alertes :", len(lines), "- appareils abonnés :", len(subs), "- serveur a
 if ready and subs and not STANDBY:
     for l in lines[:8]:
         who, _, rest = l.partition(" : "); label = who.split(" ")[0]
-        title = ("Trader " + label if label.startswith("#") else label) + (" (sous-compte)" if "sous-compte" in who else "")
-        send(title, rest[:1].upper() + rest[1:])
+        title = shown(label) + (" (sous-compte)" if "sous-compte" in who else "")
+        send(title, rest[:1].upper() + rest[1:], who=label)   # who : l'app retrouve le trader même quand le titre ne porte pas son numéro
     if len(lines) > 8: send("Traders suivis", "%d autres mouvements. Ouvre l'app pour les voir." % (len(lines) - 8))
 sent += [hashlib.sha256(l.encode()).hexdigest()[:16] for l in lines]
 funding()   # en dernier, juste avant d'enregistrer l'état : une panne ailleurs ne peut pas faire renvoyer la même alerte
-json.dump({"subs": subs, "gone": gone[-50:], "sent": sent[-400:], "maj": st.get("maj"), "maj_t": st.get("maj_t", 0), "eq": st.get("eq"), "eq_t": st.get("eq_t", 0), "req_t": st.get("req_t", 0), "fund": st.get("fund"), "fund_t": st.get("fund_t", 0)}, open(STATE, "w"))
+json.dump({"subs": subs, "gone": gone[-50:], "sent": sent[-400:], "maj": st.get("maj"), "maj_t": st.get("maj_t", 0), "eq": st.get("eq"), "wr": st.get("wr"), "eq_t": st.get("eq_t", 0), "req_t": st.get("req_t", 0), "fund": st.get("fund"), "fund_t": st.get("fund_t", 0)}, open(STATE, "w"))
