@@ -20,6 +20,9 @@ SERVER = os.environ.get("SERVER") == "1"   # lancé par tools/server.py sur le s
 PCT, FLOOR = 0.5, 1e6   # seuil d'alerte : 50 % de la valeur du compte du trader, 1 M$ au minimum. Mêmes valeurs dans app.js (A_PCT, A_MIN).
 # Alerte funding : moyenne sur 7 jours et sur 24 heures, en % par an. Un marché signalé ne l'est à nouveau qu'après être repassé sous F_OFF.
 F_ON, F_DAY, F_OFF, F_OI, F_VOL = 25, 20, 12.5, 30e6, 5e6   # et au moins 30 M$ de positions ouvertes et 5 M$ de volume sur 24 h
+# Gain potentiel : après les 36 alertes que cette règle aurait données en 2025-2026, le funding des 30 jours suivants a fait de 35 à 68 % du taux signalé (moitié centrale des cas).
+# Au-delà de 40 %/an, le taux retombe plus vite : le calcul s'arrête à 40.
+F_KEEP, F_CAP = (.35, .68), 40
 # Seulement des marchés dont on peut acheter le sous-jacent en face du short. Ni pétrole ni gaz : leur funding compense le changement mensuel de contrat, ce n'est pas un gain.
 F_MAIN = "BTC ETH SOL HYPE XRP".split()
 F_XYZ = ("NVDA GOOGL MU CRCL AAPL TSLA NBIS SNDK INTC MSTR META AMZN MSFT AMD PLTR TSM IREN COIN TLT NET ORCL HOOD MRVL LITE CRWV LLY COST AVGO BABA BMNR MRNA NFLX "
@@ -183,6 +186,10 @@ def funding_due(now, h):   # h : funding horaire (temps en ms, taux), du plus an
     w = [r for t, r in h if t > (now - 7 * 86400) * 1000]; d = [r for t, r in h if t > (now - 86400) * 1000]
     return (sum(w) / len(w) * 876000, sum(d) / len(d) * 876000) if len(w) >= 160 and len(d) >= 22 else None
 
+def gain(w, fee):   # pour 1 M$ de position short et autant de sous-jacent, sur 30 jours, frais d'entrée et de sortie déduits (fee, en % de la position)
+    a, b = (round(max(0, min(w, F_CAP) * k * 30 / 365 - fee) * 10) for k in F_KEEP)   # 1 % de 1 M$ = 10 k$
+    return "%d à %d k$" % (a, b)
+
 def funding():   # une fois par heure : prévient quand le funding d'un marché liquide reste élevé (les longs paient les shorts)
     if time.time() - st.get("fund_t", 0) < 3600: return
     on = dict(st.get("fund") or {}); new = []; now = time.time()
@@ -191,11 +198,11 @@ def funding():   # une fois par heure : prévient quand le funding d'un marché 
         for dex, names in (("", F_MAIN), ("xyz", F_XYZ)):
             meta, ctx = hl({"type": "metaAndAssetCtxs", **({"dex": dex} if dex else {})})
             for u, c in zip(meta["universe"], ctx):
-                if u["name"].split(":")[-1] in names and not u.get("isDelisted"): m[u["name"]] = (float(c["funding"] or 0) * 876000, float(c["openInterest"]) * float(c["markPx"] or 0), float(c["dayNtlVlm"]))
+                if u["name"].split(":")[-1] in names and not u.get("isDelisted"): m[u["name"]] = (float(c["funding"] or 0) * 876000, float(c["openInterest"]) * float(c["markPx"] or 0), float(c["dayNtlVlm"]), .25 if not dex else .12 if u.get("growthMode") == "enabled" else .28)
         # l'historique n'est lu que pour les marchés déjà signalés et ceux dont le taux du moment est élevé, pour ménager la limite de requêtes
-        todo = [c for c, (f, oi, v) in sorted(m.items(), key=lambda x: -x[1][0]) if c in on or (f >= .6 * F_DAY and oi >= F_OI and v >= F_VOL)][:15]
+        todo = [c for c, (f, oi, v, _) in sorted(m.items(), key=lambda x: -x[1][0]) if c in on or (f >= .6 * F_DAY and oi >= F_OI and v >= F_VOL)][:10]
         for c in todo:
-            a = funding_due(now, [(x["time"], float(x["fundingRate"])) for x in hl({"type": "fundingHistory", "coin": c, "startTime": int((now - 7 * 86400) * 1000)})]); time.sleep(.3)
+            a = funding_due(now, [(x["time"], float(x["fundingRate"])) for x in hl({"type": "fundingHistory", "coin": c, "startTime": int((now - 7 * 86400) * 1000)})]); time.sleep(2)
             if not a: continue
             if c in on:
                 if a[0] < F_OFF: del on[c]
@@ -205,9 +212,12 @@ def funding():   # une fois par heure : prévient quand le funding d'un marché 
     st["fund_t"] = now
     n = 0
     if new and ready and subs and not STANDBY:
-        name = lambda c: c.split(":")[-1]; line = lambda c, w, d: "%.0f %%/an en moyenne sur 7 jours, %.0f %% sur 24 h." % (w, d)
-        if len(new) == 1: n = send("Funding élevé : " + name(new[0][0]), line(*new[0]), url="./", quiet=1)
-        else: n = send("Funding élevé : " + ", ".join(name(x[0]) for x in new[:4]) + (" +%d" % (len(new) - 4) if len(new) > 4 else ""), "\n".join(name(x[0]) + " : " + line(*x) for x in new[:4]), url="./", quiet=1)
+        name = lambda c: c.split(":")[-1]
+        if len(new) == 1:
+            c, w, d = new[0]; n = send("Funding élevé : " + name(c), "%.0f %%/an sur 7 jours, %.0f %% sur 24 h.\nGain potentiel : %s en 30 jours pour 1 M$ de position, frais déduits." % (w, d, gain(w, m[c][3])), url="./", quiet=1)
+        else:
+            more = " +%d" % (len(new) - 4) if len(new) > 4 else ""
+            n = send("Funding élevé : " + ", ".join(name(x[0]) for x in new[:4]) + more, "\n".join("%s : %.0f %%/an, %s" % (name(c), w, gain(w, m[c][3])) for c, w, d in new[:4]) + "\nGain potentiel en 30 jours pour 1 M$ de position, frais déduits.", url="./", quiet=1)
         if not n:   # rien n'est parti : ces marchés seront signalés au prochain contrôle
             for x in new: on.pop(x[0], None)
     st["fund"] = on
