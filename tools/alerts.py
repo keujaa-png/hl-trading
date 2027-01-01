@@ -18,6 +18,12 @@ API, OWNER, TOKEN = "https://api.github.com/repos/" + REPO, REPO.split("/")[0].l
 TITLE = "Abonnement notifications"
 SERVER = os.environ.get("SERVER") == "1"   # lancé par tools/server.py sur le serveur permanent : pas de jeton GitHub, lecture seule des demandes d'abonnement
 PCT, FLOOR = 0.5, 1e6   # seuil d'alerte : 50 % de la valeur du compte du trader, 1 M$ au minimum. Mêmes valeurs dans app.js (A_PCT, A_MIN).
+# Alerte funding : moyenne sur 7 jours et sur 24 heures, en % par an. Un marché signalé ne l'est à nouveau qu'après être repassé sous F_OFF.
+F_ON, F_DAY, F_OFF, F_OI, F_VOL = 25, 20, 12.5, 30e6, 5e6   # et au moins 30 M$ de positions ouvertes et 5 M$ de volume sur 24 h
+# Seulement des marchés dont on peut acheter le sous-jacent en face du short. Ni pétrole ni gaz : leur funding compense le changement mensuel de contrat, ce n'est pas un gain.
+F_MAIN = "BTC ETH SOL HYPE XRP".split()
+F_XYZ = ("NVDA GOOGL MU CRCL AAPL TSLA NBIS SNDK INTC MSTR META AMZN MSFT AMD PLTR TSM IREN COIN TLT NET ORCL HOOD MRVL LITE CRWV LLY COST AVGO BABA BMNR MRNA NFLX "
+         "USAR RKLB BE CRWD SMH PURRDAT GOLD SILVER SPCX CBRS DRAM SKHY SP500 XYZ100").split()
 LINKS = "https://raw.githubusercontent.com/keujaa-png/bybit-spaghetti/main/linked_wallets.json"
 
 os.makedirs(STATE_DIR, exist_ok=True)
@@ -82,9 +88,9 @@ def close(issue, ok, text):
         gh("/issues/%d" % issue["number"], {"state": "closed", "state_reason": "completed" if ok else "not_planned"}, "PATCH")
     except Exception as e: print("Demande", issue["number"], "non fermée :", type(e).__name__)
 
-def send(title, body, only=None):
+def send(title, body, only=None, **extra):
     from pywebpush import webpush, WebPushException
-    data = json.dumps({"title": title, "body": body, "url": "./#trades"}, ensure_ascii=False)
+    data = json.dumps({"title": title, "body": body, "url": "./#trades", **extra}, ensure_ascii=False)
     n = 0
     for s in list(only if only is not None else subs):
         try:
@@ -173,6 +179,40 @@ def majority():   # compte les traders long et short, toutes les 4 minutes envir
         print("Bascule de la majorité vers", side, "- notification envoyée à", n, "appareil(s)")
     if side: st["maj"] = {"side": side, "L": L, "S": S, "N": N}
 
+def funding_due(now, h):   # h : funding horaire (temps en ms, taux), du plus ancien au plus récent. Rend les moyennes 7 jours et 24 heures en % par an, None si l'historique est incomplet
+    w = [r for t, r in h if t > (now - 7 * 86400) * 1000]; d = [r for t, r in h if t > (now - 86400) * 1000]
+    return (sum(w) / len(w) * 876000, sum(d) / len(d) * 876000) if len(w) >= 160 and len(d) >= 22 else None
+
+def funding():   # une fois par heure : prévient quand le funding d'un marché liquide reste élevé (les longs paient les shorts)
+    if time.time() - st.get("fund_t", 0) < 3600: return
+    on = dict(st.get("fund") or {}); new = []; now = time.time()
+    try:
+        m = {}
+        for dex, names in (("", F_MAIN), ("xyz", F_XYZ)):
+            meta, ctx = hl({"type": "metaAndAssetCtxs", **({"dex": dex} if dex else {})})
+            for u, c in zip(meta["universe"], ctx):
+                if u["name"].split(":")[-1] in names and not u.get("isDelisted"): m[u["name"]] = (float(c["funding"] or 0) * 876000, float(c["openInterest"]) * float(c["markPx"] or 0), float(c["dayNtlVlm"]))
+        # l'historique n'est lu que pour les marchés déjà signalés et ceux dont le taux du moment est élevé, pour ménager la limite de requêtes
+        todo = [c for c, (f, oi, v) in sorted(m.items(), key=lambda x: -x[1][0]) if c in on or (f >= .6 * F_DAY and oi >= F_OI and v >= F_VOL)][:15]
+        for c in todo:
+            a = funding_due(now, [(x["time"], float(x["fundingRate"])) for x in hl({"type": "fundingHistory", "coin": c, "startTime": int((now - 7 * 86400) * 1000)})]); time.sleep(.3)
+            if not a: continue
+            if c in on:
+                if a[0] < F_OFF: del on[c]
+            elif a[0] >= F_ON and a[1] >= F_DAY: on[c] = round(now); new.append((c, *a))
+    except Exception as e:
+        print("Funding : lecture incomplète (%s), nouvel essai au prochain passage." % type(e).__name__); return
+    st["fund_t"] = now
+    n = 0
+    if new and ready and subs and not STANDBY:
+        name = lambda c: c.split(":")[-1]; line = lambda c, w, d: "%.0f %%/an en moyenne sur 7 jours, %.0f %% sur 24 h." % (w, d)
+        if len(new) == 1: n = send("Funding élevé : " + name(new[0][0]), line(*new[0]), url="./", quiet=1)
+        else: n = send("Funding élevé : " + ", ".join(name(x[0]) for x in new[:4]) + (" +%d" % (len(new) - 4) if len(new) > 4 else ""), "\n".join(name(x[0]) + " : " + line(*x) for x in new[:4]), url="./", quiet=1)
+        if not n:   # rien n'est parti : ces marchés seront signalés au prochain contrôle
+            for x in new: on.pop(x[0], None)
+    st["fund"] = on
+    print("Funding : %d marchés lus sur %d, signalés en cours : %s%s" % (len(todo), len(m), ", ".join(on) or "aucun", " - notification envoyée à %d appareil(s)" % n if new and not STANDBY else ""))
+
 STANDBY = standby()
 majority()
 lines = [l for l in watch() if hashlib.sha256(l.encode()).hexdigest()[:16] not in sent]
@@ -184,4 +224,5 @@ if ready and subs and not STANDBY:
         send(title, rest[:1].upper() + rest[1:])
     if len(lines) > 8: send("Traders suivis", "%d autres mouvements. Ouvre l'app pour les voir." % (len(lines) - 8))
 sent += [hashlib.sha256(l.encode()).hexdigest()[:16] for l in lines]
-json.dump({"subs": subs, "gone": gone[-50:], "sent": sent[-400:], "maj": st.get("maj"), "maj_t": st.get("maj_t", 0), "eq": st.get("eq"), "eq_t": st.get("eq_t", 0), "req_t": st.get("req_t", 0)}, open(STATE, "w"))
+funding()   # en dernier, juste avant d'enregistrer l'état : une panne ailleurs ne peut pas faire renvoyer la même alerte
+json.dump({"subs": subs, "gone": gone[-50:], "sent": sent[-400:], "maj": st.get("maj"), "maj_t": st.get("maj_t", 0), "eq": st.get("eq"), "eq_t": st.get("eq_t", 0), "req_t": st.get("req_t", 0), "fund": st.get("fund"), "fund_t": st.get("fund_t", 0)}, open(STATE, "w"))

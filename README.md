@@ -53,6 +53,8 @@ Ordres en attente : la fiche d'un trader liste ses ordres en attente de 1 M$ et 
 
 Seuil d'alerte : 50 % de la valeur du compte du trader sur Hyperliquid, tous ses comptes réunis, avec un minimum de 1 M$ (`A_PCT` et `A_MIN` dans `app.js`, `PCT` et `FLOOR` dans `tools/alerts.py`, à garder identiques). La valeur des comptes est relue quatre fois par jour par la tâche « Statistiques traders » et publiée avec les win rates. Deux cas déclenchent une alerte sur un marché : une position qui atteint le seuil en partant de moins de la moitié du seuil ou après un retournement, et un renfort d'au moins le seuil en moins d'une heure sur une position déjà là. Une heure de silence par marché après une alerte. 0x15a4 garde en plus une notification à chaque mouvement.
 
+Funding : une fois par heure, `tools/alerts.py` prévient quand le funding d'un marché liquide (30 M$ de positions ouvertes, 5 M$ de volume sur 24 h) atteint 25 %/an en moyenne sur 7 jours et 20 % sur 24 h (`F_ON`, `F_DAY`). Le même marché n'est signalé à nouveau qu'après être repassé sous 12,5 % (`F_OFF`). Seuls sont suivis des marchés dont le sous-jacent s'achète facilement en face d'un short ; pétrole et gaz sont exclus, leur funding ne fait que compenser le changement mensuel de contrat. Notification seule : elle n'apparaît pas dans l'app (`quiet`, dans `sw.js`).
+
 Vue d'ensemble : l'écran Traders compte les traders long, short et neutres (long ou short quand l'écart entre les longs et les shorts d'un trader dépasse 5 % de leur total et 10 k$). La tâche fait le même compte toutes les 4 minutes environ, sur les traders de `tools/watch10.py`, et envoie « Bascule : majorité long » ou « short » quand la majorité change de camp, avec au moins deux traders d'avance.
 
 ## Fichiers

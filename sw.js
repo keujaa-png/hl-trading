@@ -3,7 +3,7 @@ self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", e => e.waitUntil(self.clients.claim()));
 self.addEventListener("push", e => {
   let d = {}; try { d = e.data.json() } catch { d = { body: e.data ? e.data.text() : "" } }
-  e.waitUntil(Promise.all([self.registration.showNotification(d.title || "HL Trading", { body: d.body || "", icon: "icon.png", data: { url: d.url || "./#trades" } }), keep(d)]));
+  e.waitUntil(Promise.all([self.registration.showNotification(d.title || "HL Trading", { body: d.body || "", icon: "icon.png", data: { url: d.url || "./#trades" } }), d.quiet ? null : keep(d)]));   // quiet : notification seule, rien dans l'app
 });
 // Chaque notification reçue est gardée sur l'appareil (les 60 dernières) : l'écran Alertes les affiche tout de suite, sans attendre de relire les traders.
 let line = Promise.resolve();
